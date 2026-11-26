@@ -12,7 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..agents.reports import ReportResult, market_report
+from ..agents.reports import (
+    ReportResult,
+    market_report,
+    market_snapshot_document,
+    normalize_target,
+)
 from ..infra.logging import redact_text
 from ..infra.startup_errors import startup_error
 from ..intel.evidence import load_evidence_documents, save_evidence_documents
@@ -87,6 +92,12 @@ class CollaborationStore:
                 CREATE TABLE IF NOT EXISTS research_results (
                     command_id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,run_id TEXT NOT NULL,
                     input_revision INTEGER NOT NULL,result TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS session_call_fingerprints (
+                    session_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    kind TEXT NOT NULL, name TEXT NOT NULL,
+                    first_run_id TEXT NOT NULL, first_call_ref TEXT NOT NULL,
+                    result_json TEXT NOT NULL, created_at TEXT NOT NULL,
+                    PRIMARY KEY(session_id, fingerprint));
                 CREATE TABLE IF NOT EXISTS research_tasks (
                     task_id TEXT PRIMARY KEY,agent_id TEXT NOT NULL,run_id TEXT NOT NULL,
                     input_revision INTEGER NOT NULL,status TEXT NOT NULL,
@@ -254,6 +265,21 @@ class CollaborationStore:
         self._remember(db, "create_session", request_id, payload, response)
         return response
 
+    @staticmethod
+    def _session_title(
+        mode: str | None,
+        symbol: str | None,
+        root_question: str | None,
+        target: dict[str, Any] | None,
+    ) -> str:
+        if mode == "topic":
+            return str(root_question or "")
+        if mode == "report":
+            if isinstance(target, dict) and target.get("venue") == "okx":
+                return f"OKX {target.get('instrument_id') or symbol} 市场研报"
+            return f"{symbol} 市场研报"
+        return "历史研究"
+
     def start_turn(
         self,
         session_id: str,
@@ -312,15 +338,14 @@ class CollaborationStore:
                 "created_at": now_iso(),
             },
         )
+        target_obj = json.loads(session["target"]) if session["target"] else None
         record.update(
             session_id=session_id,
             mode=session["mode"],
-            target=json.loads(session["target"]) if session["target"] else None,
-            title=session["root_question"]
-            if session["mode"] == "topic"
-            else f"{session['symbol']} 市场研报"
-            if session["mode"] == "report"
-            else "历史研究",
+            target=target_obj,
+            title=self._session_title(
+                session["mode"], session["symbol"], session["root_question"], target_obj
+            ),
             action=action,
             input_revision=0,
             research_input={
@@ -700,6 +725,10 @@ class CollaborationStore:
                 if row["applied_revision"] != revision or pending:
                     return False
             record = json.loads(row["record"])
+            if not record.get("market_snapshot") and row["initial_state"]:
+                init_state = json.loads(row["initial_state"])
+                if isinstance(init_state, dict) and init_state.get("market_snapshot"):
+                    record["market_snapshot"] = init_state["market_snapshot"]
             if incomplete:
                 for key in (
                     "preflight_report",
@@ -729,7 +758,7 @@ class CollaborationStore:
             published = ReportResult.model_validate(jsonable(report))
             if record.get("mode") and (
                 published.input_revision != revision
-                or jsonable(published.target) != record.get("target")
+                or normalize_target(published.target) != normalize_target(record.get("target"))
             ):
                 raise SessionConflict("报告范围或输入版本与本轮不一致")
             published.input_revision = revision
@@ -737,6 +766,14 @@ class CollaborationStore:
                 published.kind != "topic" or advice is not None or published.advice is not None
             ):
                 raise SessionConflict("专题结果不能包含交易建议")
+            if not incomplete and record.get("mode") != "topic":
+                market_doc = market_snapshot_document(record, advice)
+                if market_doc is not None:
+                    old = {
+                        d.evidence_id: d for d in load_evidence_documents(self.path.parent, run_id)
+                    }
+                    old[market_doc.evidence_id] = market_doc
+                    save_evidence_documents(self.path.parent, run_id, list(old.values()))
             record["report"] = jsonable(published)
             _derive_record_views(record)
             db.execute(
@@ -881,14 +918,13 @@ class CollaborationStore:
                     (session_id,),
                 )
             ]
+        target_obj = json.loads(row["target"]) if row["target"] else None
         return {
             **dict(row),
-            "target": json.loads(row["target"]) if row["target"] else None,
-            "title": row["root_question"]
-            if row["mode"] == "topic"
-            else f"{row['symbol']} 市场研报"
-            if row["mode"] == "report"
-            else "历史研究",
+            "target": target_obj,
+            "title": self._session_title(
+                row["mode"], row["symbol"], row["root_question"], target_obj
+            ),
             "agents": agents,
             "runs": runs,
             "tasks": tasks,
@@ -1062,6 +1098,59 @@ class CollaborationStore:
                 "SELECT result FROM research_results WHERE command_id=?", (command_id,)
             ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def get_call_fingerprint(self, session_id: str, fingerprint: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT first_run_id, first_call_ref, result_json
+                   FROM session_call_fingerprints WHERE session_id=? AND fingerprint=?""",
+                (session_id, fingerprint),
+            ).fetchone()
+        return (
+            {
+                "first_run_id": row["first_run_id"],
+                "first_call_ref": row["first_call_ref"],
+                "result_payload": json.loads(row["result_json"]),
+            }
+            if row is not None
+            else None
+        )
+
+    def save_call_fingerprint(
+        self,
+        session_id: str,
+        fingerprint: str,
+        *,
+        kind: str,
+        name: str,
+        run_id: str,
+        call_ref: str,
+        result_payload: Any,
+    ) -> dict[str, Any]:
+        # Saved public evidence must retain the original text for its content hash and quotes.
+        result_json = (
+            json.dumps(result_payload, ensure_ascii=False)
+            if name == "tool:public_html"
+            else encode(result_payload)
+        )
+        with self.transaction() as db:
+            db.execute(
+                """INSERT INTO session_call_fingerprints VALUES(?,?,?,?,?,?,?,?)
+                   ON CONFLICT(session_id, fingerprint) DO NOTHING""",
+                (
+                    session_id,
+                    fingerprint,
+                    kind,
+                    name,
+                    run_id,
+                    call_ref,
+                    result_json,
+                    now_iso(),
+                ),
+            )
+            first = self.get_call_fingerprint(session_id, fingerprint)
+            assert first is not None
+            return first
 
     def result(
         self, command_id: str, agent_id: str, run_id: str, revision: int, result: Any

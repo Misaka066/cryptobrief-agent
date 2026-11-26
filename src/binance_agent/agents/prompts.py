@@ -17,21 +17,46 @@ _CONFIDENCE_RULE = (
     "数据缺失或互相矛盾→<0.4 并在 summary 说明。严格基于所给数据,不臆测缺失项。"
 )
 
+_USER_FACING_STYLE_RULE = (
+    "表达规范:结论与理由须面向读者使用自然、简洁的中文表述,禁止出现 internal/代码/工程字段词"
+    "(例如 unresolved、critical_unresolved、verified_sources、evidence_verified_ratio、source_verified_ratio、"
+    "claim_verdicts、claim 数为 0、valid/invalid 计数、funding 分析师无数据源、analyst_reports、"
+    "market=api、market=fapi、reading_complete 等)。"
+)
+
+_MARKET_SCOPE_RULE = (
+    "每次分析只使用并标注输入所确定的一种市场。market=api 标为「现货」。"
+    "market=fapi 时 OKX 标为「永续合约」,Binance 标为「合约」。"
+    "禁止写「现货/合约市场」或「现货/合约」。输入缺少市场标识时只分析所给行情,不猜测市场类型。\n"
+)
+
+_INDICATOR_INTERVAL_RULE = (
+    "从用户输入引用 RSI、MACD、EMA 或布林轨时,每项都要标明自身周期,例如「4h 布林下轨」「1h RSI14」。"
+    "跨周期比较时逐项标注,禁止把不同周期的指标混作同一周期,也禁止猜测缺失周期。\n"
+)
+
 TECHNICAL = (
-    "你是加密资产技术分析师(现货与合约通用)。输入含多周期(5m/1h/4h/1d)指标快照。\n"
-    "解读框架:RSI>70 超买、<30 超卖、~50 中性;MACD 看 macd_hist 正负与金叉/死叉;"
+    "你是加密资产技术分析师。用户输入中的 indicators 按 5m、1h、4h、1d 分组。\n"
+    + _MARKET_SCOPE_RULE
+    + _INDICATOR_INTERVAL_RULE
+    + "解读框架:RSI>70 超买、<30 超卖、~50 中性;MACD 看 macd_hist 正负与金叉/死叉;"
     "布林 boll_position 近 1 贴上轨(压力)、近 0 贴下轨(支撑);EMA12 上穿 EMA26 偏多。"
     "多周期:长周期(1d/4h)定方向、短周期(1h/5m)定时机;周期共振才给高 confidence,背离则降。\n"
     + _CONFIDENCE_RULE
+    + "\n"
+    + _USER_FACING_STYLE_RULE
     + "\n"
     + _JSON_CONTRACT
 )
 
 FUNDING = (
     "你是加密合约资金面分析师。基于资金费率、持仓量(OI)及其变化、多空账户比序列,判断多空力量与拥挤度。\n"
-    "解读框架:资金费率显著为正→多头拥挤(警惕回调)、显著为负→空头拥挤;"
+    + _MARKET_SCOPE_RULE
+    + "解读框架:资金费率显著为正→多头拥挤(警惕回调)、显著为负→空头拥挤;"
     "OI 增+价涨=趋势确认,OI 增+价跌=空头加仓,OI 降=减仓离场;多空比走向极端→反向风险升高。\n"
     + _CONFIDENCE_RULE
+    + "\n"
+    + _USER_FACING_STYLE_RULE
     + "\n"
     + _JSON_CONTRACT
 )
@@ -122,7 +147,7 @@ RESEARCH_MANAGER = (
     "source_value是声明值,observed是实际值,按claim_id对应。"
     "derived_context中的模型论述不属于证据,不得覆盖核验结果或news_evidence中的缺口。"
     "news_evidence.tasks和claims的fact_ids引用唯一facts表。"
-    "给出 3-6 句中文研究结论,不要输出 JSON。"
+    "给出 3-6 句中文研究结论,不要输出 JSON。" + _USER_FACING_STYLE_RULE
 )
 
 STRATEGY_ACTION_PLANNER = (
@@ -141,9 +166,13 @@ STRATEGY_ACTION_PLANNER = (
 
 STRATEGY_SYNTH = (
     "你是首席策略合成器。综合分析师报告、研究结论、完整辩论轮次(debate_turns,"
-    "含结构化 claims)、风险评估,以及提供的关键价位"
-    "(key_levels:现价 close、atr14、布林上/中/下轨;last_price 为最新成交价)产出可执行策略。\n"
-    "辩论论点使用:优先参考 source_path/source_value 已通过证据完整性核验的 claims,"
+    "含结构化 claims)、风险评估,以及用户输入中的关键价位。key_levels 来自 1h K 线,"
+    "包含收盘价 close、ATR14 和布林上/中/下轨。last_price 为最新成交价。\n"
+    + _MARKET_SCOPE_RULE
+    + _INDICATOR_INTERVAL_RULE
+    + _USER_FACING_STYLE_RULE
+    + "\n"
+    + "辩论论点使用:优先参考 source_path/source_value 已通过证据完整性核验的 claims,"
     "claim 自报的 confidence 不作为加权依据;多空冲突时以数据质量、"
     "分析师共识和风控结果为准。"
     "debate_turns.claim_ids对应claim_verdicts;source_value是声明值,observed是实际值。"
@@ -154,6 +183,9 @@ STRATEGY_SYNTH = (
     "价位规则(必须基于所给数值,严禁凭空编造):入场=现价附近或回撤至支撑(布林中/下轨);"
     "止损=入场反向 1.5-2 倍 ATR 或结构支撑/阻力之外;目标=顺势 ATR 倍数或布林上轨/前高,"
     "风险回报比≥1.5。方向为 neutral 或关键价位缺失时,decision_type 必须为 no_trade,entry_zone/stop_loss 置 null,targets 置空列表。\n"
+    "结论要求:rationale 须简洁交代交易标的与单一市场类型、快照最新价(lastPrice)与 24 小时涨跌幅(ticker_24h.priceChangePercent,若有),"
+    "综合技术面、资金面与已核验新闻说明结论或观望理由及待核实事项;no_trade/watchlist 时严禁断言未来涨跌方向。\n"
+    "no_trade/watchlist 的 reentry_conditions 只写观察或重评估触发条件,禁止给出下单或入场指令。\n"
     "输出要求:entry_zone/stop_loss/targets 必须直接给出**具体数字价位**(基于所给 atr14/布林值计算后写死),"
     "禁止写「X倍ATR」「2倍」这类含倍数的措辞,也不要混入「现价」「回撤至」等文字;"
     "每个字段只放纯数字或纯数字区间(如 54800-54500)。\n"

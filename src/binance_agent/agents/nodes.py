@@ -742,7 +742,8 @@ async def strategy_planner(
         steps=steps,
         tool_events=tool_events,
     )
-    quality_report = (quality.get("output") or {}).get("data_quality_report") or {}
+    quality_ok, quality_output = _planner_tool_output(quality)
+    quality_report = quality_output.get("data_quality_report") or {}
     if _quality_blocked(quality_report):
         reason = "数据质量不足:" + "; ".join(quality_report.get("reasons") or ["关键数据缺失"])
         steps[-1]["decision"] = "no_trade"
@@ -758,7 +759,7 @@ async def strategy_planner(
                 "tool_events": tool_events,
             }
         )
-    if not quality.get("ok", False):
+    if not quality_ok:
         reason = _tool_error_reason(quality)
         steps[-1]["decision"] = "no_trade"
         return done(
@@ -791,7 +792,8 @@ async def strategy_planner(
         steps=steps,
         tool_events=tool_events,
     )
-    if not indicators.get("ok", False):
+    indicators_ok, indicators_output = _planner_tool_output(indicators)
+    if not indicators_ok:
         reason = _tool_error_reason(indicators)
         steps[-1]["decision"] = "no_trade"
         return done(
@@ -808,7 +810,7 @@ async def strategy_planner(
             action_status="fallback",
         )
 
-    missing = (indicators.get("output") or {}).get("missing_intervals") or []
+    missing = indicators_output.get("missing_intervals") or []
     if missing:
         steps[-1]["decision"] = "watchlist"
         return done(
@@ -1019,6 +1021,11 @@ async def strategy_synth(
         }
     payload = {
         "symbol": state["symbol"],
+        "market": state.get("market"),
+        "venue": snapshot.get("venue"),
+        "instrument_id": snapshot.get("instrument_id"),
+        "snapshot_fetched_at": snapshot.get("fetched_at"),
+        "ticker_24h": snapshot.get("ticker_24h") or {},
         "last_price": (snapshot.get("ticker_24h") or {}).get("lastPrice"),
         "key_levels": key_levels,
         "analyst_reports": [r.model_dump(mode="json") for r in state["analyst_reports"]],
@@ -1155,17 +1162,28 @@ async def _planner_tool_call(
         }
     else:
         event = _tool_result_payload(result)
+        errors = event.get("errors")
+        if (
+            isinstance(errors, list)
+            and errors
+            and isinstance(errors[0], dict)
+            and errors[0].get("category") == "duplicate_blocked"
+        ):
+            event["duplicate_blocked"] = True
+    observation = {
+        "ok": bool(event.get("ok")),
+        "output": event.get("output"),
+        "errors": event.get("errors") or [],
+    }
+    if event.get("duplicate_blocked"):
+        observation["duplicate_blocked"] = True
     tool_events.append(event)
     steps.append(
         {
             "step": step_no,
             "thought": thought,
             "action": name,
-            "observation": {
-                "ok": bool(event.get("ok")),
-                "output": event.get("output"),
-                "errors": event.get("errors") or [],
-            },
+            "observation": observation,
             "decision": "continue",
         }
     )
@@ -1339,7 +1357,8 @@ async def _rerun_quality_and_decide(
         steps=steps,
         tool_events=tool_events,
     )
-    if not quality.get("ok", False):
+    quality_ok, quality_output = _planner_tool_output(quality)
+    if not quality_ok:
         steps[-1]["decision"] = "no_trade"
         return {
             "planner_steps": steps,
@@ -1352,7 +1371,7 @@ async def _rerun_quality_and_decide(
             "tool_events": tool_events,
             "runtime_events": [runtime_event],
         }
-    quality_report = (quality.get("output") or {}).get("data_quality_report") or {}
+    quality_report = quality_output.get("data_quality_report") or {}
     if _quality_blocked(quality_report):
         steps[-1]["decision"] = "no_trade"
         return {
@@ -1459,6 +1478,13 @@ def _tool_result_payload(result: Any) -> dict[str, Any]:
         dumped = result.model_dump(mode="json")
         return dumped if isinstance(dumped, dict) else {}
     return result if isinstance(result, dict) else {}
+
+
+def _planner_tool_output(event: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    output = event.get("output") or {}
+    if event.get("duplicate_blocked") and isinstance(output.get("cached_output"), dict):
+        return True, output["cached_output"]
+    return bool(event.get("ok")), output
 
 
 def _tool_error_reason(event: dict[str, Any]) -> str:

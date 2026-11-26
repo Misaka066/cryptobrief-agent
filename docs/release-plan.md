@@ -1,5 +1,5 @@
 ---
-status: active
+status: completed
 created: 2026-11-14
 scope: product-release-and-open-source
 ---
@@ -92,3 +92,11 @@ CI 同提交分别构建 Windows x64 ZIP 与 macOS arm64 包并汇总，普通 p
 - 干净 checkout 安装/测试通过，两包与源码一致，许可与公开内容审查闭合。
 
 使用现有定向测试，新增独立专题、隔离、迁移、导出的必要行为测试。冻结后运行完整 Ruff、格式、mypy、JS 检查、pytest，浏览器与原生覆盖主流程。真实模型只做明确额度的小量 smoke；合成演示仅作交互/故障证据。证据核验、数据保护、原生验收或许可仍有阻断时保持 draft，不提前宣称发布完成。
+
+## 0.3.0a1 交付结果（2026-11-15）
+
+P1–P6 已完成。干净仓库 https://github.com/d874284271-commits/binance-agent 已公开，prerelease https://github.com/d874284271-commits/binance-agent/releases/tag/v0.3.0a1 已发布，tag 指向 a70cf701dd8079dae13f350c8c43d635eb5eaf46。实际构建、原生验收范围及安装限制以该 Release 说明为准。
+
+Linux/Windows 三个 Python 版本与双平台构建 CI 43612434314 成功。macOS 27.2 arm64 与 Windows 11 Home 24H2 x64 完成设置、三入口、历史、导出取消/成功、停止、关闭与重开；退出后端口和进程结束。合成报告和隔离本地端点用于交互验收，不证明真实模型质量。7 个公开附件均经未登录请求确认 HTTP 200，GitHub SHA-256 digest 与验收产物一致；记录 /tmp/binance-published-verification.json。
+
+旧 binance-agent-private-history 仍私有；新仓库已启用 private vulnerability reporting。临时传包与本地模型探针服务已关闭，诊断脚本已移除。本地原工作区既有修改和私人研究保留，未进入公开仓库。本计划的完成状态只在原工作区更新，不改变已验收发布提交。

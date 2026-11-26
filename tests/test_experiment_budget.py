@@ -4,7 +4,11 @@ import json
 
 import pytest
 
-from binance_agent.eval.experiment_budget import record_phase_snapshot, reserve_phase
+from binance_agent.eval.experiment_budget import (
+    archive_and_reset_ledger,
+    record_phase_snapshot,
+    reserve_phase,
+)
 
 
 def test_experiment_ledger_reserves_fixed_phases_and_records_upper_cost(tmp_path) -> None:
@@ -164,3 +168,44 @@ def test_new_settled_attempt_uses_actual_overrun_but_never_refunds_reservation(t
     record_phase_snapshot(path, "dev", snapshot)
     assert reserve_phase(path, "dev") == 11.0
     assert json.loads(path.read_text())["phases"]["dev"]["unknown_cost_requests"] == 1
+
+
+def test_archive_and_reset_ledger_preserves_old_archive_and_supports_custom_phases(
+    tmp_path,
+) -> None:
+    path = tmp_path / "experiment-ledger.json"
+    archive_path = tmp_path / "experiment-ledger-archive.json"
+    reserve_phase(path, "dev")
+    record_phase_snapshot(path, "dev", {"cost_committed_usd": 4.25, "requests_reserved": 3})
+
+    saved = archive_and_reset_ledger(
+        path,
+        archive_path,
+        phase_allocations={
+            "stage1_2_runtime": 5.0,
+            "stage3_filter": 10.0,
+            "stage5_holdout_live": 35.0,
+        },
+        total_budget_usd=50.0,
+    )
+    assert saved == archive_path
+    archived_payload = json.loads(archive_path.read_text())
+    assert archived_payload["phases"]["dev"]["reserved_upper_usd"] == 4.25
+
+    assert reserve_phase(path, "stage5_holdout_live") == 35.0
+    record_phase_snapshot(
+        path,
+        "stage5_holdout_live",
+        {"attempts": [{"id": "s1", "reserved_cost_usd": 1.25, "status": "ok"}]},
+    )
+    assert reserve_phase(path, "stage5_holdout_live") == 33.75
+    with pytest.raises(ValueError):
+        reserve_phase(path, "unknown")
+
+    saved_second = archive_and_reset_ledger(
+        path,
+        archive_path,
+        phase_allocations={"stage1_2_runtime": 10.0},
+        total_budget_usd=50.0,
+    )
+    assert saved_second is not None and saved_second != archive_path and saved_second.exists()

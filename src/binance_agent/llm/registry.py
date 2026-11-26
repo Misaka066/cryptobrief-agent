@@ -16,8 +16,9 @@ import httpx
 from langchain_core.language_models import BaseChatModel
 
 from ..agents.runtime import RuntimeModelCandidate
+from ..infra.retry import DEFAULT_LLM_MAX_RETRIES
 from ..infra.secrets import resolve_secret
-from ..infra.settings import LlmConfig, LlmEndpoint
+from ..infra.settings import LlmConfig, LlmEndpoint, ReasoningEffort
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +232,7 @@ class LlmRegistry:
                 timeout_s=float(endpoint.timeout),
                 max_retries=endpoint.max_retries,
                 structured_output=endpoint.structured_output,
+                reasoning_effort=endpoint.reasoning_effort,
             )
             for endpoint, model in resolved
         ]
@@ -238,8 +240,7 @@ class LlmRegistry:
     def runtime_config_for(self, agent: str) -> dict[str, Any]:
         """该 agent 端点的 AgentRuntime 外层配置(供节点构造 AgentRuntime)。
 
-        ``candidates`` 是生效路径,逐端点携带 timeout/retry/结构化输出能力。旧的三个
-        primary 字段暂留给既有调用方,避免图构建和离线注入发生不必要破坏。
+        ``candidates`` 逐端点携带超时、重试、结构化输出和推理强度。顶层字段对应主端点。
         """
         endpoint_name, _ = self._resolve(agent)
         endpoint = self._endpoints[endpoint_name]
@@ -247,6 +248,7 @@ class LlmRegistry:
             "timeout_s": float(endpoint.timeout),
             "max_retries": endpoint.max_retries,
             "structured_output": endpoint.structured_output,
+            "reasoning_effort": endpoint.reasoning_effort,
             "candidates": self.runtime_candidates_for(agent),
         }
 
@@ -307,6 +309,7 @@ class LlmRegistry:
         structured_output: bool | None = None,
         fallback_verified: bool | None = None,
         max_concurrency: int | None = None,
+        reasoning_effort: ReasoningEffort | None = None,
     ) -> None:
         """新增或更新一个供应商端点(api_key_ref 默认 llm_<name>_key,与加密库约定一致)。"""
         existing = self._endpoints.get(name)
@@ -318,7 +321,12 @@ class LlmRegistry:
             models=models if models is not None else (existing.models if existing else []),
             temperature=existing.temperature if existing else 0.3,
             timeout=existing.timeout if existing else 60,
-            max_retries=existing.max_retries if existing else 2,
+            max_retries=existing.max_retries if existing else DEFAULT_LLM_MAX_RETRIES,
+            reasoning_effort=(
+                reasoning_effort
+                if reasoning_effort is not None
+                else (existing.reasoning_effort if existing else "medium")
+            ),
             structured_output=(
                 structured_output
                 if structured_output is not None
@@ -368,6 +376,7 @@ class LlmRegistry:
                 "model": e.model,
                 "models": e.models,
                 "structured_output": e.structured_output,
+                "reasoning_effort": e.reasoning_effort,
                 "fallback_verified": e.fallback_verified,
                 "max_concurrency": e.max_concurrency,
                 "has_key": include_secret_status and resolve_secret(e.api_key_ref) is not None,

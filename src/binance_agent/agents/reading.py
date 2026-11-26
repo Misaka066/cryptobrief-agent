@@ -27,6 +27,18 @@ def merge_intervals(intervals: list[list[int]], length: int) -> list[list[int]]:
     return merged
 
 
+def _missing_intervals(covered: list[list[int]], length: int) -> list[list[int]]:
+    missing: list[list[int]] = []
+    cursor = 0
+    for start, end in covered:
+        if start > cursor:
+            missing.append([cursor, start])
+        cursor = end
+    if cursor < length:
+        missing.append([cursor, length])
+    return missing
+
+
 def coverage_for(
     doc: EvidenceDocument,
     record: dict[str, Any] | None = None,
@@ -35,8 +47,8 @@ def coverage_for(
 ) -> dict[str, Any]:
     """按正文内容版本、阅读计划版本及可选问题版本重建覆盖记录。
 
-    内容完整性或版本不匹配时丢弃旧覆盖;complete 仅表示非空正文的 processed
-    区间无缺口,不代表所有事实已 verified。返回新记录,不直接修改传入 record。
+    内容完整性或版本不匹配时丢弃旧覆盖。complete 表示正文已处理或经确定性相关性筛查。
+    返回新记录,不直接修改传入 record。
     """
     old = record or {}
     actual_hash = hashlib.sha256(doc.text.encode("utf-8")).hexdigest()
@@ -53,14 +65,7 @@ def coverage_for(
     length = len(doc.text)
     for stage in ("submitted", "processed", "verified"):
         record[f"{stage}_intervals"] = merge_intervals(record.get(f"{stage}_intervals", []), length)
-    missing: list[list[int]] = []
-    cursor = 0
-    for start, end in record["processed_intervals"]:
-        if start > cursor:
-            missing.append([cursor, start])
-        cursor = end
-    if cursor < length:
-        missing.append([cursor, length])
+    missing = _missing_intervals(record["processed_intervals"], length)
     complete = integrity_valid and bool(length) and not missing
     record.update(
         evidence_id=doc.evidence_id,
@@ -82,7 +87,46 @@ def coverage_for(
         if complete
         else "unread_saved_text",
     )
+    if valid and length and old.get("status") == "screened_irrelevant":
+        mark_screened_irrelevant(record, old.get("screening_reason") or "no_relevance_signals")
     return record
+
+
+def mark_screened_irrelevant(record: dict[str, Any], reason: str) -> None:
+    record.update(
+        body_screened=True,
+        screening_reason=reason,
+        status="screened_irrelevant",
+        complete=True,
+        covered_chars=record["total_chars"],
+        unprocessed_intervals=[],
+        reason=None,
+    )
+
+
+def coverage_for_researcher(
+    records: dict[str, dict[str, Any]], batch: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """为本次请求标出即将送读的区间,保留尚未排入批次的区间。"""
+    planned: dict[str, dict[str, Any]] = {identity: {} for identity in records}
+    mark_batch(planned, batch, "pending")
+    views = []
+    for identity, record in records.items():
+        intervals = planned[identity].get("pending_intervals")
+        if not intervals:
+            views.append(record)
+            continue
+        length = record["total_chars"]
+        scheduled = merge_intervals([*record["processed_intervals"], *intervals], length)
+        view = {key: value for key, value in record.items() if key != "covered_chars"}
+        view.update(
+            status="pending_in_current_batch",
+            reason=None,
+            pending_intervals=merge_intervals(intervals, length),
+            unprocessed_intervals=_missing_intervals(scheduled, length),
+        )
+        views.append(view)
+    return views
 
 
 def coverage_gaps(records: list[dict[str, Any]]) -> list[str]:

@@ -2,7 +2,15 @@
 
 本项目的重要变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本约定。
 
-## [0.3.0a1] - Unreleased
+## [0.3.0a2] - 2026-11-26
+
+- 市场研报强制保留行情快照、多周期 K 线技术指标与数据源出处，打通 `Binance Vision` 现货与显式 `OKX` 现货/永续入口（遇 Binance HTTP 451 返回明确 503 提示并支持桌面端一键切换）。
+- 官方公告正文接入零 LLM 相关性预筛、公关编号头过滤（`Release Number ...` / `FOR IMMEDIATE RELEASE`）及专题跨年日期锚定与核验失败时已核验事实保底。
+- 运行控制引入活跃计时截止（保留 7 次指数退避）、基于 `sha256` 的会话级调用指纹去重与只读网络诊断 `GET /diagnostics/network`。
+- 新增可选模型推理强度 `reasoning_effort`（`none`/`low`/`medium`/`high`，默认 `medium`，遇 HTTP 400 自动降级缓存）与多供应商后备开关 `#fallback-verified`。
+- 新增提示词用户向表达约束与输出文本清洗，减少摘要/建议/风控字段中的内部工程术语泄漏。
+
+## [0.3.0a1] - 2026-11-15
 
 本条目描述当前开源预览候选，发布及平台验收以同版本 Release 说明为准。
 

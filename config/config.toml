@@ -79,7 +79,8 @@ model = "gpt-4o-mini"            # 端点默认模型
 models = ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"]  # UI 可选(亦可手填/拉取)
 temperature = 0.3
 timeout = 60
-max_retries = 2
+max_retries = 7                  # 首发后最多重试7次,等待0.8秒起翻倍,上限70秒
+reasoning_effort = "medium"
 structured_output = false       # 端点确认支持 response_format=json_object 后再开启
 max_concurrency = 1             # 研究模式初始端点并发;完成探测后再显式调高
 
@@ -191,5 +192,6 @@ max_rounds = 2
 max_documents = 12
 max_requests = 100
 deadline_s = 600
+wall_deadline_s = 3600  # deadline_s 是活跃工作上限，限流、退避或冷却等待且无在途请求时暂停计时。
 input_mode = "evidence"
 workflow = "multi_debate"

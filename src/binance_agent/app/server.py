@@ -16,6 +16,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -39,6 +40,7 @@ from ..agents.context import COMPACTION_PROMPT_VERSION, CONTEXT_VERSION, Context
 from ..agents.graph import build_graph
 from ..agents.output_validation import OUTPUT_SCHEMA_VERSION
 from ..agents.reading import ANALYSIS_VERSION
+from ..agents.reports import market_snapshot_document
 from ..agents.state import DISCLAIMER
 from ..agents.tools import ToolInvocationResult, ToolRegistry, build_default_tool_registry
 from ..demo import (
@@ -54,6 +56,7 @@ from ..demo import (
 )
 from ..infra.bounded_http import BoundedAsyncClient
 from ..infra.logging import redact_text
+from ..infra.network_diag import diagnose_network_connectivity
 from ..infra.paths import resolve_data_path
 from ..infra.profiles import apply_profile
 from ..infra.runtime_config import (
@@ -72,6 +75,7 @@ from ..infra.secrets import resolve_secret, store_secret
 from ..infra.settings import (
     ConfidenceConfig,
     NetworkConfig,
+    ReasoningEffort,
     Settings,
     StrategyPlannerMode,
     effective_strategy_planner_mode,
@@ -82,8 +86,10 @@ from ..infra.settings import (
 from ..infra.startup_errors import StartupError, startup_error
 from ..intel.aggregator import IntelAggregator, build_providers
 from ..intel.content import ContentFetcher, HttpxPinnedTransport
+from ..intel.evidence import OFFICIAL_DOMAINS
 from ..intel.sources import SOURCE_SPECS, source_catalog, source_spec
 from ..llm.registry import AGENT_NAMES, LlmRegistry
+from ..market.okx_client import OkxRestClient, build_okx_market_snapshot
 from ..market.rest_client import BinanceRestClient
 from ..market.snapshot import build_market_snapshot
 from ..market.ws_manager import BinanceWsManager
@@ -174,6 +180,7 @@ def _research_config_fingerprint(settings: Settings, *, include_collaboration: b
                         "temperature",
                         "timeout",
                         "max_retries",
+                        "reasoning_effort",
                         "structured_output",
                         "fallback_verified",
                         "max_concurrency",
@@ -299,9 +306,23 @@ def _build_runtime_graph(settings: Settings, registry: LlmRegistry, app: FastAPI
                 "fapi": getattr(app.state, "rest_client", None),
                 "api": getattr(app.state, "spot_client", None),
             },
+            "rest_clients_by_venue": {
+                "binance": {
+                    "fapi": getattr(app.state, "rest_client", None),
+                    "api": getattr(app.state, "spot_client", None),
+                },
+                "okx": {
+                    "fapi": getattr(app.state, "okx_rest_client", None),
+                    "api": getattr(app.state, "okx_spot_client", None),
+                },
+            },
             "build_market_snapshot": getattr(
                 app.state, "market_snapshot_builder", build_market_snapshot
             ),
+            "snapshot_builders": {
+                "binance": getattr(app.state, "market_snapshot_builder", build_market_snapshot),
+                "okx": getattr(app.state, "okx_snapshot_builder", build_okx_market_snapshot),
+            },
         }
 
     def research_runtime_config(agent: str) -> dict[str, Any]:
@@ -318,14 +339,7 @@ def _build_runtime_graph(settings: Settings, registry: LlmRegistry, app: FastAPI
     if settings.research.enabled and not hasattr(app.state, "content_fetcher"):
         app.state.content_fetcher = ContentFetcher(
             transport=HttpxPinnedTransport(),
-            trusted_official_domains={
-                "sec.gov",
-                "federalreserve.gov",
-                "cftc.gov",
-                "ecb.europa.eu",
-                "ethereum.org",
-                "github.com",
-            },
+            trusted_official_domains={*OFFICIAL_DOMAINS, "github.com"},
         )
     from ..agents.topic import build_topic_graph
     from ..intel.search import TavilySearch
@@ -513,6 +527,11 @@ async def _stream_graph_events(
     run_store.append_event(run_id, "final", final_payload)
     _append_checkpoint_event(run_store, run_id, checkpointer, "completed")
     run_store.complete(run_id, final_advice)
+    record = run_store.get(run_id)
+    if record is not None:
+        market_doc = market_snapshot_document(record, final_advice)
+        if market_doc is not None:
+            run_store.save_evidence(run_id, [market_doc])
     yield _sse_event("final", _enrich_final_payload(run_store, run_id, final_payload))
 
 
@@ -585,41 +604,70 @@ async def _prepare_session_state(
     store = app.state.run_store
     previous = store.get(run_id) or {}
     registry = app.state.tool_registry
-    client = app.state.spot_client if market == "api" else app.state.rest_client
+    raw_target = previous.get("target")
+    target: dict[str, Any] = raw_target if isinstance(raw_target, dict) else {}
+    venue = str(target.get("venue") or "binance").strip() or "binance"
+    raw_inst = target.get("instrument_id")
+    instrument_id = str(raw_inst).strip() if raw_inst else None
+    client = (
+        (
+            getattr(app.state, "okx_spot_client", None)
+            if market == "api"
+            else getattr(app.state, "okx_rest_client", None)
+        )
+        if venue == "okx"
+        else (app.state.spot_client if market == "api" else app.state.rest_client)
+    )
+    builder = (
+        getattr(app.state, "okx_snapshot_builder", build_okx_market_snapshot)
+        if venue == "okx"
+        else getattr(app.state, "market_snapshot_builder", build_market_snapshot)
+    )
     market_payload = previous.get("market_snapshot")
     topic = previous.get("mode") == "topic"
     if not market_payload and symbol is not None:
+        market_tool_payload: dict[str, Any] = {"symbol": symbol, "market": market}
+        if venue != "binance" or instrument_id:
+            market_tool_payload["venue"] = venue
+        if instrument_id:
+            market_tool_payload["instrument_id"] = instrument_id
         result = await _invoke_tool(
             registry=registry,
             run_store=store,
             run_id=run_id,
             name="market_snapshot",
-            payload={"symbol": symbol, "market": market},
+            payload=market_tool_payload,
             context={
                 "rest_client": client,
-                "build_market_snapshot": getattr(
-                    app.state, "market_snapshot_builder", build_market_snapshot
-                ),
+                "build_market_snapshot": builder,
             },
         )
         market_payload = (result.output or {}).get("market_snapshot") or {}
         store.append_event(run_id, "market", market_payload)
     intel_payload = previous.get("intel_snapshot")
     if not intel_payload and not topic:
+        intel_tool_payload: dict[str, Any] = {"symbol": symbol, "research_question": question}
+        if venue != "binance":
+            intel_tool_payload["venue"] = venue
         result = await _invoke_tool(
             registry=registry,
             run_store=store,
             run_id=run_id,
             name="intel_snapshot",
-            payload={"symbol": symbol, "research_question": question},
+            payload=intel_tool_payload,
             context={"aggregator": app.state.aggregator},
         )
         intel_payload = (result.output or {}).get("intel_snapshot") or {}
         store.append_event(run_id, "intel", intel_payload)
     latest_price = None
     with contextlib.suppress(httpx.HTTPError, ValueError, TypeError, KeyError):
-        if symbol is not None:
-            latest_price = float((await client.ticker_24h(symbol)).get("lastPrice"))
+        if symbol is not None and client is not None:
+            fresh_ticker = (
+                await client.ticker_24h(symbol, instrument_id=instrument_id)
+                if venue == "okx" and instrument_id
+                else await client.ticker_24h(symbol)
+            )
+            latest_price = float(fresh_ticker.get("lastPrice"))
     return {
         "mode": previous.get("mode"),
         "target": previous.get("target"),
@@ -717,6 +765,7 @@ class UpsertEndpointRequest(BaseModel):
     api_key: str | None = None  # 仅经 body;加密落盘,绝不回传/记日志
     structured_output: bool | None = None
     fallback_verified: bool | None = None
+    reasoning_effort: ReasoningEffort | None = None
     max_concurrency: int | None = Field(None, ge=1, le=16)
     use_for_all_roles: bool = False
 
@@ -857,11 +906,14 @@ def create_app(settings: Settings) -> FastAPI:
                 demo_market = DemoMarketData()
                 rest_client: Any = DemoRestClient("fapi")
                 spot_client: Any = DemoRestClient("api")
+                okx_rest_client: Any = DemoRestClient("fapi", venue="okx")
+                okx_spot_client: Any = DemoRestClient("api", venue="okx")
                 intel_http: Any = DemoHttpClient()
                 aggregator: Any = DemoIntelAggregator()
                 registry = build_demo_registry(settings.llm)
                 app.state.demo_market_data = demo_market
                 app.state.market_snapshot_builder = demo_market.build_snapshot
+                app.state.okx_snapshot_builder = demo_market.build_snapshot
                 if settings.research.enabled:
                     app.state.content_fetcher = DemoResearchContent()
                 ws_manager: Any = DemoWsManager("fapi")
@@ -873,6 +925,10 @@ def create_app(settings: Settings) -> FastAPI:
                 app.state.rest_client = rest_client
                 spot_client = BinanceRestClient("api", timeout=10.0, proxy=_proxy)
                 app.state.spot_client = spot_client
+                okx_rest_client = OkxRestClient("fapi", timeout=10.0, proxy=_proxy)
+                okx_spot_client = OkxRestClient("api", timeout=10.0, proxy=_proxy)
+                app.state.okx_rest_client = okx_rest_client
+                app.state.okx_spot_client = okx_spot_client
                 _intel_http_kwargs: dict[str, Any] = {
                     "timeout": settings.intel.per_source_timeout,
                     "headers": {"User-Agent": "binance-agent/0.2 (+local analysis)"},
@@ -886,10 +942,13 @@ def create_app(settings: Settings) -> FastAPI:
                 registry = LlmRegistry(settings.llm, proxy=_proxy)
                 app.state.llm_registry = registry
                 app.state.market_snapshot_builder = build_market_snapshot
+                app.state.okx_snapshot_builder = build_okx_market_snapshot
                 ws_manager = BinanceWsManager("fapi", proxy=_proxy)
                 spot_ws_manager = BinanceWsManager("api", proxy=_proxy)
             app.state.rest_client = rest_client
             app.state.spot_client = spot_client
+            app.state.okx_rest_client = okx_rest_client
+            app.state.okx_spot_client = okx_spot_client
             app.state.intel_http = intel_http
             app.state.aggregator = aggregator
             app.state.llm_registry = registry
@@ -978,6 +1037,8 @@ def create_app(settings: Settings) -> FastAPI:
                     "run_store",
                     "rest_client",
                     "spot_client",
+                    "okx_rest_client",
+                    "okx_spot_client",
                     "intel_http",
                     "llm_registry",
                     "graph_checkpointer",
@@ -1056,13 +1117,19 @@ def create_app(settings: Settings) -> FastAPI:
                 return JSONResponse({"detail": str(exc)}, status_code=409)
         return await call_next(request)
 
-    def _select_client(market: str) -> BinanceRestClient:
-        if market == "fapi":
-            client: BinanceRestClient = app.state.rest_client
-            return client
-        if market == "api":
-            spot: BinanceRestClient = app.state.spot_client
-            return spot
+    def _select_client(market: str, venue: str = "binance") -> Any:
+        if venue == "binance":
+            if market == "fapi":
+                return app.state.rest_client
+            if market == "api":
+                return app.state.spot_client
+        elif venue == "okx":
+            if market == "fapi":
+                return app.state.okx_rest_client
+            if market == "api":
+                return app.state.okx_spot_client
+        else:
+            raise HTTPException(status_code=422, detail="未知数据源,支持 binance / okx")
         raise HTTPException(status_code=422, detail="未知市场,支持 fapi(合约) / api(现货)")
 
     @app.get("/health")
@@ -1119,30 +1186,73 @@ def create_app(settings: Settings) -> FastAPI:
             "intel": {"status": intel_status, "sources": intel_sources},
         }
 
+    @app.get("/diagnostics/network")
+    async def diagnostics_network(
+        timeout_s: float = Query(6.0, gt=0.5, le=30.0),
+    ) -> dict[str, Any]:
+        proxy = (
+            settings.network.proxy
+            or os.environ.get("HTTPS_PROXY")
+            or os.environ.get("https_proxy")
+            or os.environ.get("HTTP_PROXY")
+            or os.environ.get("http_proxy")
+            or None
+        )
+        diag_fn = getattr(app.state, "network_diagnostics_fn", diagnose_network_connectivity)
+        return await diag_fn(proxy=proxy, timeout_s=timeout_s)
+
     @app.get("/symbols")
-    async def symbols(market: Literal["api", "fapi"] = "fapi") -> dict[str, Any]:
+    async def symbols(
+        market: Literal["api", "fapi"] = "fapi",
+        venue: Literal["binance", "okx"] = "binance",
+    ) -> dict[str, Any]:
         if settings.profile == "demo":
-            return {
-                "market": market,
-                "synthetic": True,
-                "symbols": [
-                    {
-                        "symbol": x,
-                        "base_asset": x.removesuffix("USDT"),
-                        "quote_asset": "USDT",
-                        "name": n,
-                        "market": market,
-                    }
-                    for x, n in (
-                        ("BTCUSDT", "Bitcoin / 比特币"),
-                        ("ETHUSDT", "Ethereum / 以太坊"),
-                        ("SOLUSDT", "Solana"),
-                    )
-                ],
-            }
-        client = app.state.spot_client if market == "api" else app.state.rest_client
+            rows = [
+                {
+                    "symbol": x,
+                    "base_asset": x.removesuffix("USDT"),
+                    "quote_asset": "USDT",
+                    "name": n,
+                    "market": market,
+                    **(
+                        {
+                            "venue": "okx",
+                            "instrument_id": (
+                                f"{x.removesuffix('USDT')}-USDT-SWAP"
+                                if market == "fapi"
+                                else f"{x.removesuffix('USDT')}-USDT"
+                            ),
+                        }
+                        if venue == "okx"
+                        else {}
+                    ),
+                }
+                for x, n in (
+                    ("BTCUSDT", "Bitcoin / 比特币"),
+                    ("ETHUSDT", "Ethereum / 以太坊"),
+                    ("SOLUSDT", "Solana"),
+                )
+            ]
+            payload: dict[str, Any] = {"market": market, "synthetic": True, "symbols": rows}
+            if venue == "okx":
+                payload["venue"] = "okx"
+            return payload
+        client = _select_client(market, venue)
         try:
-            return {"market": market, "symbols": await client.symbol_catalog()}
+            catalog = await client.symbol_catalog()
+            result: dict[str, Any] = {"market": market, "symbols": catalog}
+            if venue == "okx":
+                result["venue"] = "okx"
+            return result
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 451:
+                raise HTTPException(
+                    503,
+                    "当前网络出口触发交易所地区限制(HTTP 451):Binance USDⓈ-M 合约不可直连;可切换 Binance 现货、OKX 永续/现货,或在设置中更换代理;独立专题仍可使用",
+                ) from exc
+            raise HTTPException(
+                503, "暂时无法读取交易对目录,请检查网络后重试;独立专题仍可使用"
+            ) from exc
         except (httpx.HTTPError, ValueError, KeyError, TimeoutError) as exc:
             raise HTTPException(
                 503, "暂时无法读取交易对目录,请检查网络后重试;独立专题仍可使用"
@@ -1158,10 +1268,22 @@ def create_app(settings: Settings) -> FastAPI:
             description="交易对,如 BTCUSDT",
         ),
         market: str = Query("fapi", description="市场: fapi(合约) / api(现货)"),
+        venue: Literal["binance", "okx"] = Query("binance", description="交易所: binance / okx"),
+        instrument_id: str | None = Query(
+            None, max_length=48, pattern="^[A-Za-z0-9_-]+$", description="可选合约/现货代码"
+        ),
     ) -> dict[str, object]:
-        client = _select_client(market)
-        builder = getattr(app.state, "market_snapshot_builder", build_market_snapshot)
-        snap = await builder(client, symbol)
+        client = _select_client(market, venue)
+        if venue == "okx":
+            builder = getattr(app.state, "okx_snapshot_builder", build_okx_market_snapshot)
+            snap = (
+                await builder(client, symbol, instrument_id=instrument_id)
+                if instrument_id
+                else await builder(client, symbol)
+            )
+        else:
+            builder = getattr(app.state, "market_snapshot_builder", build_market_snapshot)
+            snap = await builder(client, symbol)
         return snap.model_dump(mode="json")
 
     @app.get("/intel")
@@ -1180,11 +1302,15 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.get("/runs/{run_id}/evidence/{evidence_id}")
     async def get_evidence(run_id: str, evidence_id: str) -> dict[str, Any]:
-        if app.state.run_store.get(run_id) is None:
+        record = app.state.run_store.get(run_id)
+        if record is None:
             raise HTTPException(status_code=404, detail="run not found")
         for doc in app.state.run_store.load_evidence(run_id):
             if doc.evidence_id == evidence_id:
                 return cast(dict[str, Any], doc.model_dump(mode="json"))
+        market_doc = market_snapshot_document(record)
+        if market_doc is not None and market_doc.evidence_id == evidence_id:
+            return market_doc.model_dump(mode="json")
         raise HTTPException(status_code=404, detail="evidence not found")
 
     @app.get("/runs/{run_id}")
@@ -1340,6 +1466,8 @@ def create_app(settings: Settings) -> FastAPI:
         ),
         market: str = Query("fapi", description="市场: fapi(合约) / api(现货)"),
         research_question: str = Query("", max_length=2000),
+        venue: Literal["binance", "okx"] = Query("binance", description="交易所: binance / okx"),
+        instrument_id: str | None = Query(None, max_length=48, pattern="^[A-Za-z0-9_-]+$"),
     ) -> EventSourceResponse:
         """接受本机研究请求,在准入成功后创建运行并输出 SSE 进度。
 
@@ -1351,7 +1479,25 @@ def create_app(settings: Settings) -> FastAPI:
             if market not in {"api", "fapi"}:
                 raise HTTPException(422, "unknown market")
             try:
-                session, turn = await manager.new_session_turn(symbol, market, research_question)
+                if venue == "okx":
+                    target_payload: dict[str, Any] = {
+                        "kind": "asset",
+                        "symbol": symbol.upper(),
+                        "market": market,
+                        "venue": "okx",
+                        **({"instrument_id": instrument_id} if instrument_id else {}),
+                    }
+                    session, turn = await manager.new_session_turn(
+                        symbol.upper(),
+                        market,
+                        research_question,
+                        mode="report",
+                        target=target_payload,
+                    )
+                else:
+                    session, turn = await manager.new_session_turn(
+                        symbol, market, research_question
+                    )
             except SessionConflict as exc:
                 raise HTTPException(409, str(exc)) from exc
             return EventSourceResponse(
@@ -1373,7 +1519,7 @@ def create_app(settings: Settings) -> FastAPI:
         if reservation is None:
             raise HTTPException(status_code=429, detail="too many concurrent analyses")
         try:
-            client = _select_client(market)
+            client = _select_client(market, venue)
         except BaseException:
             await reservation.release()
             raise
@@ -1418,17 +1564,25 @@ def create_app(settings: Settings) -> FastAPI:
             try:
                 yield _sse_event("run", {"run_id": run_id, "symbol": symbol, "market": market})
                 _append_checkpoint_event(run_store, run_id, checkpointer, "active")
+                market_payload_input: dict[str, Any] = {"symbol": symbol, "market": market}
+                if venue != "binance" or instrument_id:
+                    market_payload_input["venue"] = venue
+                if instrument_id:
+                    market_payload_input["instrument_id"] = instrument_id
+                snapshot_builder = (
+                    getattr(app.state, "okx_snapshot_builder", build_okx_market_snapshot)
+                    if venue == "okx"
+                    else getattr(app.state, "market_snapshot_builder", build_market_snapshot)
+                )
                 market_tool = await _invoke_tool(
                     registry=tool_registry,
                     run_store=run_store,
                     run_id=run_id,
                     name="market_snapshot",
-                    payload={"symbol": symbol, "market": market},
+                    payload=market_payload_input,
                     context={
                         "rest_client": client,
-                        "build_market_snapshot": getattr(
-                            app.state, "market_snapshot_builder", build_market_snapshot
-                        ),
+                        "build_market_snapshot": snapshot_builder,
                     },
                 )
                 market_payload = (market_tool.output or {}).get("market_snapshot") or {}
@@ -1437,17 +1591,27 @@ def create_app(settings: Settings) -> FastAPI:
 
                 latest_price = None
                 try:
-                    fresh_ticker = await client.ticker_24h(symbol)
+                    fresh_ticker = (
+                        await client.ticker_24h(symbol, instrument_id=instrument_id)
+                        if venue == "okx" and instrument_id
+                        else await client.ticker_24h(symbol)
+                    )
                     latest_price = float(fresh_ticker.get("lastPrice"))
                 except Exception as exc:
                     logger.info("fresh ticker probe failed symbol=%s: %s", symbol, exc)
 
+                intel_payload_input: dict[str, Any] = {
+                    "symbol": symbol,
+                    "research_question": research_question,
+                }
+                if venue != "binance":
+                    intel_payload_input["venue"] = venue
                 intel_tool = await _invoke_tool(
                     registry=tool_registry,
                     run_store=run_store,
                     run_id=run_id,
                     name="intel_snapshot",
-                    payload={"symbol": symbol, "research_question": research_question},
+                    payload=intel_payload_input,
                     context={"aggregator": aggregator},
                 )
                 intel_payload = (intel_tool.output or {}).get("intel_snapshot") or {}
@@ -1455,6 +1619,19 @@ def create_app(settings: Settings) -> FastAPI:
                 yield _sse_event("intel", intel_payload)
 
                 state: dict[str, Any] = {
+                    **(
+                        {
+                            "target": {
+                                "kind": "asset",
+                                "symbol": symbol,
+                                "market": market,
+                                "venue": "okx",
+                                **({"instrument_id": instrument_id} if instrument_id else {}),
+                            }
+                        }
+                        if venue == "okx"
+                        else {}
+                    ),
                     "research_demo": settings.profile == "demo",
                     "research_run_id": run_id,
                     "research_question": research_question,
@@ -1627,6 +1804,10 @@ def create_app(settings: Settings) -> FastAPI:
                 created.append(rest)
                 spot = BinanceRestClient("api", timeout=10.0, proxy=proxy)
                 created.append(spot)
+                okx_rest = OkxRestClient("fapi", timeout=10.0, proxy=proxy)
+                created.append(okx_rest)
+                okx_spot = OkxRestClient("api", timeout=10.0, proxy=proxy)
+                created.append(okx_spot)
                 intel_client = BoundedAsyncClient(
                     timeout=candidate.intel.per_source_timeout,
                     headers={"User-Agent": "binance-agent/0.2 (+local analysis)"},
@@ -1637,11 +1818,23 @@ def create_app(settings: Settings) -> FastAPI:
                 replacements.update(
                     rest_client=rest,
                     spot_client=spot,
+                    okx_rest_client=okx_rest,
+                    okx_spot_client=okx_spot,
                     intel_http=intel_client,
                     ws_manager=BinanceWsManager("fapi", proxy=proxy),
                     spot_ws_manager=BinanceWsManager("api", proxy=proxy),
                 )
-                retired.extend([app.state.rest_client, app.state.spot_client, app.state.intel_http])
+                retired.extend(
+                    res
+                    for res in (
+                        getattr(app.state, "rest_client", None),
+                        getattr(app.state, "spot_client", None),
+                        getattr(app.state, "okx_rest_client", None),
+                        getattr(app.state, "okx_spot_client", None),
+                        getattr(app.state, "intel_http", None),
+                    )
+                    if res is not None
+                )
             aggregator = getattr(app.state, "aggregator", None)
             if candidate.intel != settings.intel or candidate.network != settings.network or reset:
                 aggregator = (
@@ -1740,6 +1933,7 @@ def create_app(settings: Settings) -> FastAPI:
             api_key_ref=ref,
             structured_output=req.structured_output,
             fallback_verified=req.fallback_verified,
+            reasoning_effort=req.reasoning_effort,
             max_concurrency=req.max_concurrency,
         )
         if not settings.llm.endpoints:

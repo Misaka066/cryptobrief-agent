@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,62 @@ DEFAULT_EXPERIMENT_LEDGER = (
 )
 
 
+def archive_and_reset_ledger(
+    path: Path | str,
+    archive_path: Path | str | None = None,
+    *,
+    phase_allocations: dict[str, float],
+    total_budget_usd: float = TOTAL_BUDGET_USD,
+) -> Path | None:
+    """Archive any existing ledger verbatim before initializing a fresh phase budget."""
+    if not phase_allocations or any(
+        not math.isfinite(float(v)) or float(v) <= 0 for v in phase_allocations.values()
+    ):
+        raise ValueError("phase_allocations must contain positive finite values")
+    if not math.isfinite(float(total_budget_usd)) or float(total_budget_usd) <= 0:
+        raise ValueError("total_budget_usd must be positive")
+    if sum(float(v) for v in phase_allocations.values()) > float(total_budget_usd) + 1e-9:
+        raise ValueError("sum of phase_allocations exceeds total_budget_usd")
+
+    target = Path(path)
+    saved_archive: Path | None = None
+    if target.exists():
+        raw = target.read_text(encoding="utf-8")
+        dest = (
+            Path(archive_path)
+            if archive_path is not None
+            else target.with_name(f"{target.stem}-archive{target.suffix}")
+        )
+        if dest.exists():
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            dest = dest.with_name(f"{dest.stem}-{stamp}{dest.suffix}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_archive = dest.with_suffix(".tmp")
+        tmp_archive.write_text(raw, encoding="utf-8")
+        tmp_archive.replace(dest)
+        saved_archive = dest
+
+    fresh = {
+        "version": 1,
+        "total_allocation_usd": round(float(total_budget_usd), 8),
+        "reset_at": datetime.now(timezone.utc).isoformat(),
+        "archived_from": str(saved_archive) if saved_archive is not None else None,
+        "phases": {
+            name: {
+                "allocation_usd": round(float(allocation), 8),
+                "reserved": False,
+                "reserved_upper_usd": 0.0,
+                "unknown_cost_requests": 0,
+                "requests_reserved": 0,
+                "attempt_ids": [],
+            }
+            for name, allocation in phase_allocations.items()
+        },
+    }
+    _save(target, fresh)
+    return saved_archive
+
+
 def reserve_phase(path: Path | str, phase: str) -> float:
     """Reserve one fixed phase allowance and return its remaining ceiling.
 
@@ -30,17 +87,18 @@ def reserve_phase(path: Path | str, phase: str) -> float:
     starting a second process or changing its output directory consume only
     what the first process did not reserve.
     """
-    if phase not in PHASE_ALLOCATIONS:
-        raise ValueError(f"unknown experiment budget phase: {phase}")
     target = Path(path)
     ledger = _load(target)
     phases = ledger["phases"]
+    if phase not in phases:
+        raise ValueError(f"unknown experiment budget phase: {phase}")
+    total_cap = float(ledger.get("total_allocation_usd", TOTAL_BUDGET_USD))
     if not phases[phase]["reserved"]:
         reserved = sum(
             float(item["allocation_usd"]) for item in phases.values() if item.get("reserved")
         )
-        allocation = PHASE_ALLOCATIONS[phase]
-        if reserved + allocation > TOTAL_BUDGET_USD:
+        allocation = float(phases[phase].get("allocation_usd", PHASE_ALLOCATIONS.get(phase, 0.0)))
+        if reserved + allocation > total_cap + 1e-9:
             raise RuntimeError("experiment budget total ceiling exhausted")
         phases[phase]["reserved"] = True
         _save(target, ledger)
@@ -54,10 +112,10 @@ def reserve_phase(path: Path | str, phase: str) -> float:
 
 def record_phase_snapshot(path: Path | str, phase: str, snapshot: dict[str, Any]) -> None:
     """Persist conservative upper reservations and unknown billing counts."""
-    if phase not in PHASE_ALLOCATIONS:
-        raise ValueError(f"unknown experiment budget phase: {phase}")
     target = Path(path)
     ledger = _load(target)
+    if phase not in ledger["phases"]:
+        raise ValueError(f"unknown experiment budget phase: {phase}")
     item = ledger["phases"][phase]
     attempts = [
         attempt

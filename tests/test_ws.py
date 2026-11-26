@@ -85,7 +85,7 @@ async def test_price_stream_spot(monkeypatch: Any) -> None:
         out.append(evt)
         stop.set()
 
-    assert "stream.binance.com:9443" in captured["url"]
+    assert "data-stream.binance.vision" in captured["url"]
     assert "btcusdt@ticker" in captured["url"]
     assert out[0]["market"] == "api"
     assert out[0]["price"] == "71000.0"

@@ -425,7 +425,7 @@ async def test_full_research_graph_uses_durable_participants_and_refreshes_evide
         assert (await wait_finished(manager, second["run_id"], timeout=timeout))[
             "status"
         ] == "completed"
-        assert len(fetches) == 2  # A historical body must not suppress the next turn's fetch.
+        assert len(fetches) == 1  # Session-level call guard reuses verified body in same session.
         assert {a["agent_id"] for a in manager.store.session(session["session_id"])["agents"]} == {
             a["agent_id"] for a in agents
         }
@@ -515,7 +515,15 @@ async def test_exhausted_budget_does_not_publish_obsolete_levels(
     model.release.clear()
     clock = [time.time()]
     if limit == "deadline":
-        monkeypatch.setattr(RunBudget, "_now", lambda self: clock[0])
+        monkeypatch.setattr(
+            RunBudget,
+            "remaining_wall_s",
+            lambda self: (
+                None
+                if self.wall_deadline_at is None
+                else max(0.0, self.wall_deadline_at - clock[0])
+            ),
+        )
     async with app_fixture(tmp_path, model) as (_, manager, _):
         manager.settings.research.max_requests = 1 if limit == "requests" else 30
         session = manager.store.create_session("BTCUSDT", "fapi", "s")
@@ -528,12 +536,18 @@ async def test_exhausted_budget_does_not_publish_obsolete_levels(
         model.release.set()
         result = await wait_finished(manager, run["run_id"])
         advice = result["record"]["final_advice"]
-        assert result["status"] == "completed" and result["input_revision"] == 1
-        assert advice["decision_type"] == "no_trade" and not advice.get("entry_price")
-        assert (
-            manager.store.session(session["session_id"])["messages"][0]["status"] == "not_processed"
-        )
-        assert "未完成" in advice["rationale"]
+        if limit == "deadline":
+            assert result["status"] == "interrupted" and result["input_revision"] == 1
+            assert advice is None
+            assert manager.store.session(session["session_id"])["messages"][0]["status"] == "queued"
+        else:
+            assert result["status"] == "completed" and result["input_revision"] == 1
+            assert advice["decision_type"] == "no_trade" and not advice.get("entry_price")
+            assert (
+                manager.store.session(session["session_id"])["messages"][0]["status"]
+                == "not_processed"
+            )
+            assert "未完成" in advice["rationale"]
         assert manager.store.budget(run["run_id"])["deadline_at"] == original_deadline
         assert len(model.payloads) == 1
         assert manager.store.budget(run["run_id"])["requests_reserved"] == 1

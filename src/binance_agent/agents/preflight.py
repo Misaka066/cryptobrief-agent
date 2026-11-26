@@ -48,8 +48,11 @@ async def run_data_preflight(
     updates: dict[str, Any] = {}
 
     if effective_refetch_enabled and requested:
+        venue, instrument_id = _resolve_venue_and_instrument(state)
         context = _resolve_tool_context(tool_context)
-        capabilities = _refetch_capabilities(context, str(state.get("market") or "fapi"))
+        capabilities = _refetch_capabilities(
+            context, str(state.get("market") or "fapi"), venue=venue
+        )
         registry = tool_registry if tool_registry is not None else build_default_tool_registry()
         for kind in requested:  # requested 去重且顺序固定;每类在整个节点内最多一次。
             result = await _refetch_once(
@@ -57,6 +60,8 @@ async def run_data_preflight(
                 kind=kind,
                 symbol=str(state.get("symbol") or "").upper(),
                 market=str(state.get("market") or "fapi"),
+                venue=venue,
+                instrument_id=instrument_id,
                 context=capabilities.get(kind),
             )
             attempts.append(result["attempt"])
@@ -125,13 +130,40 @@ def _resolve_tool_context(provider: ToolContextProvider) -> dict[str, Any]:
     return dict(provider)
 
 
-def _refetch_capabilities(context: dict[str, Any], market: str) -> dict[str, dict[str, Any] | None]:
-    client = (context.get("rest_clients") or {}).get(market)
+def _resolve_venue_and_instrument(state: AgentState | dict[str, Any]) -> tuple[str, str | None]:
+    raw_target = state.get("target")
+    target: dict[str, Any] = raw_target if isinstance(raw_target, dict) else {}
+    raw_snapshot = state.get("market_snapshot")
+    market_snapshot: dict[str, Any] = raw_snapshot if isinstance(raw_snapshot, dict) else {}
+    venue = (
+        str(target.get("venue") or market_snapshot.get("venue") or "binance").strip() or "binance"
+    )
+    raw_inst = target.get("instrument_id") or market_snapshot.get("instrument_id")
+    instrument_id = str(raw_inst).strip() if raw_inst else None
+    return venue, instrument_id
+
+
+def _refetch_capabilities(
+    context: dict[str, Any], market: str, venue: str = "binance"
+) -> dict[str, dict[str, Any] | None]:
+    by_venue_map = context.get("rest_clients_by_venue")
+    if isinstance(by_venue_map, dict) and venue in by_venue_map:
+        client = (by_venue_map.get(venue) or {}).get(market)
+    elif venue == "binance":
+        client = (context.get("rest_clients") or {}).get(market)
+    else:
+        client = None
     market_context: dict[str, Any] | None = None
     if client is not None:
         market_context = {"rest_client": client}
-        if context.get("build_market_snapshot") is not None:
-            market_context["build_market_snapshot"] = context["build_market_snapshot"]
+        builders = context.get("snapshot_builders")
+        builder = (
+            builders.get(venue)
+            if isinstance(builders, dict) and venue in builders
+            else (context.get("build_market_snapshot") if venue == "binance" else None)
+        )
+        if builder is not None:
+            market_context["build_market_snapshot"] = builder
     aggregator = context.get("aggregator")
     intel_context = {"aggregator": aggregator} if aggregator is not None else None
     return {"market": market_context, "intel": intel_context}
@@ -160,6 +192,8 @@ async def _refetch_once(
     kind: str,
     symbol: str,
     market: str,
+    venue: str = "binance",
+    instrument_id: str | None = None,
     context: dict[str, Any] | None,
 ) -> dict[str, Any]:
     tool = "market_snapshot" if kind == "market" else "intel_snapshot"
@@ -174,7 +208,16 @@ async def _refetch_once(
             "tool_event": None,
             "snapshot": None,
         }
-    payload = {"symbol": symbol, "market": market} if kind == "market" else {"symbol": symbol}
+    if kind == "market":
+        payload: dict[str, Any] = {"symbol": symbol, "market": market}
+        if venue != "binance" or instrument_id:
+            payload["venue"] = venue
+        if instrument_id:
+            payload["instrument_id"] = instrument_id
+    else:
+        payload = {"symbol": symbol}
+        if venue != "binance":
+            payload["venue"] = venue
     try:
         raw_result = await registry.invoke(tool, payload, context=context)
     except Exception as exc:
@@ -196,11 +239,21 @@ async def _refetch_once(
         }
 
     event = _tool_event(raw_result)
-    output = event.get("output") if isinstance(event.get("output"), dict) else {}
+    raw_output = event.get("output")
+    output: dict[str, Any] = raw_output if isinstance(raw_output, dict) else {}
     key = "market_snapshot" if kind == "market" else "intel_snapshot"
-    fresh = output.get(key) if isinstance(output, dict) else None
-    ok = bool(event.get("ok")) and isinstance(fresh, dict) and bool(fresh)
-    reason = "refetch succeeded" if ok else _tool_failure_reason(event, tool)
+    cached = output.get("cached_output")
+    reused = bool(output.get("duplicate_blocked")) and isinstance(cached, dict)
+    payload_map: dict[str, Any] = cached if isinstance(cached, dict) and reused else output
+    fresh = payload_map.get(key)
+    ok = (bool(event.get("ok")) or reused) and isinstance(fresh, dict) and bool(fresh)
+    reason = (
+        "refetch reused from session call guard"
+        if reused and ok
+        else "refetch succeeded"
+        if ok
+        else _tool_failure_reason(event, tool)
+    )
     return {
         "attempt": {"kind": kind, "tool": tool, "ok": ok, "reason": reason},
         "tool_event": event,

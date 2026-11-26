@@ -181,7 +181,16 @@ def build_data_quality_report(
             missing.append(f"klines[{interval}]")
 
     ticker = market_snapshot.get("ticker_24h") or {}
-    for field in ("lastPrice", "highPrice", "lowPrice", "volume", "quoteVolume"):
+    is_okx_swap = (
+        str(market_snapshot.get("venue") or "").lower() == "okx"
+        and str(market_snapshot.get("market") or "") == "fapi"
+    )
+    required_ticker_fields = (
+        ("lastPrice", "highPrice", "lowPrice", "volume")
+        if is_okx_swap
+        else ("lastPrice", "highPrice", "lowPrice", "volume", "quoteVolume")
+    )
+    for field in required_ticker_fields:
         if _as_float(ticker.get(field)) is None:
             missing.append(f"ticker_24h.{field}")
 
@@ -255,7 +264,12 @@ def _source_status_category(status: Any) -> str:
     normalized = raw.lower()
     if normalized == "ok":
         return "ok"
-    if normalized.startswith("disabled") or raw.startswith("缺少 key") or "未安装" in raw:
+    if (
+        normalized.startswith("disabled")
+        or normalized.startswith("not_applicable")
+        or raw.startswith("缺少 key")
+        or "未安装" in raw
+    ):
         return "unavailable"
     if (
         normalized.startswith("error")

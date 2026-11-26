@@ -202,6 +202,7 @@ class IntelAggregator:
         research_question: str = "",
         start_date: date | None = None,
         end_date: date | None = None,
+        venue: str = "binance",
     ) -> IntelSnapshot:
         """并发收集启用来源并返回统一资讯快照,单源失败保留状态而不丢弃其他结果。
 
@@ -219,10 +220,19 @@ class IntelAggregator:
         snapshot = IntelSnapshot(symbol=ctx.symbol)
         snapshot.source_status.update(self._disabled)
 
-        selected = [p for p in self._providers if symbol is not None or p.supports_independent]
+        selected = [
+            p
+            for p in self._providers
+            if (symbol is not None or p.supports_independent)
+            and not (venue == "okx" and p.name == "binance_deriv")
+        ]
         for provider in self._providers:
             if provider not in selected:
-                snapshot.source_status[provider.name] = "not_applicable: requires asset"
+                snapshot.source_status[provider.name] = (
+                    "not_applicable: requires binance fapi"
+                    if venue == "okx" and provider.name == "binance_deriv"
+                    else "not_applicable: requires asset"
+                )
         results = await asyncio.gather(*(self._run(provider, ctx) for provider in selected))
         providers_by_name = {provider.name: provider for provider in self._providers}
         for result in results:

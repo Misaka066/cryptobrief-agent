@@ -8,6 +8,8 @@ import time
 from datetime import timezone
 from typing import Any
 
+DEFAULT_LLM_MAX_RETRIES = 7
+
 
 def parse_retry_after(raw: Any, *, now: float | None = None) -> float | None:
     """把秒数或 HTTP 日期转换为非负等待秒数;无效/负数/非有限输入返回 None。

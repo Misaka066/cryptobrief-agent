@@ -37,7 +37,25 @@ let toastTimer;
 function toast(text) { $("toast").textContent = text; visible("toast", true); clearTimeout(toastTimer); toastTimer = setTimeout(() => visible("toast", false), 4500); }
 function inputError(text = "") { $("input-error").textContent = text; visible("input-error", !!text); }
 function settingsMessage(text) { $("settings-message").textContent = text; }
-function scopeText(target, legacySymbol) { return target?.kind === "asset" ? `${target.symbol} · ${target.market === "api" ? "现货" : "合约"}` : target?.kind === "independent" ? "独立专题" : `${legacySymbol || ""} · 历史研究`; }
+function parseMarketValue(value) {
+  const raw = String(value || "fapi");
+  if (raw.startsWith("okx:")) return { venue: "okx", market: raw.slice(4) === "api" ? "api" : "fapi" };
+  return { venue: "binance", market: raw === "api" ? "api" : "fapi" };
+}
+function marketOptionValue(venue, market) { return venue === "okx" ? `okx:${market === "api" ? "api" : "fapi"}` : (market === "api" ? "api" : "fapi"); }
+function marketLabel(venue, market, long = false) {
+  if (venue === "okx") return market === "api" ? "OKX 现货" : (long ? "OKX 永续 · USDT" : "OKX 永续");
+  return market === "api" ? "现货" : (long ? "合约 USDⓈ-M" : "合约");
+}
+function scopeText(target, legacySymbol) {
+  if (target?.kind === "asset") {
+    const venue = target.venue || "binance";
+    return venue === "okx"
+      ? `${target.instrument_id || target.symbol} · ${marketLabel("okx", target.market)}`
+      : `${target.symbol} · ${target.market === "api" ? "现货" : "合约"}`;
+  }
+  return target?.kind === "independent" ? "独立专题" : `${legacySymbol || ""} · 历史研究`;
+}
 function timeText(value) { if (!value) return "时点未知"; const d = new Date(value); return Number.isNaN(d.getTime()) ? value || "时点未知" : d.toLocaleString("zh-CN", { hour12: false }); }
 function switchView(view) {
   state.view = view; window.scrollTo?.(0, 0);
@@ -56,7 +74,7 @@ function setMode(mode, save = true) {
   state.mode = mode === "topic" ? "topic" : "report";
   writeLocal("product.mode", state.mode);
   const d = state.drafts[state.mode];
-  $("symbol").value = d.symbol || ""; $("market").value = d.market || "fapi";
+  $("symbol").value = d.symbol || ""; $("market").value = ["fapi", "api", "okx:fapi", "okx:api"].includes(d.market) ? d.market : "fapi";
   $("topic-question").value = state.drafts.topic.question || "";
   $("link-asset").checked = !!state.drafts.topic.linked;
   $("mode-report").setAttribute("aria-pressed", String(state.mode === "report"));
@@ -69,16 +87,21 @@ function isAsset() { return state.mode === "report" || $("link-asset").checked; 
 function selectedAsset() {
   const raw = $("symbol").value.trim().toLowerCase();
   const rows = state.catalog[$("market").value] || [];
-  return rows.find(x => x.symbol.toLowerCase() === raw) || rows.find(x => x.base_asset.toLowerCase() === raw && x.quote_asset === "USDT") || rows.find(x => x.name.toLowerCase() === raw || x.name.toLowerCase().split(" / ").includes(raw));
+  return rows.find(x => x.symbol.toLowerCase() === raw || x.instrument_id?.toLowerCase() === raw) || rows.find(x => x.base_asset.toLowerCase() === raw && x.quote_asset === "USDT") || rows.find(x => x.name.toLowerCase() === raw || x.name.toLowerCase().split(" / ").includes(raw));
+}
+function shouldOfferOkxSwitch(market) {
+  return isAsset() && market === "fapi" && /451|OKX/i.test(String(state.catalogError[market] || ""));
 }
 function updateScope() {
   const asset = isAsset(); visible("asset-fields", asset); visible("recent-assets", asset);
   const market = $("market").value;
+  const parsed = parseMarketValue(market);
   visible("catalog-retry", asset && !!state.catalogError[market]);
+  visible("switch-okx-fapi", shouldOfferOkxSwitch(market));
   if (!asset) { $("target-preview").textContent = "独立研究 · 无需选择币种"; return; }
-  $("symbol-options").replaceChildren(...(state.catalog[market] || []).map(x => node("option", {value:x.symbol, label:`${x.name} · ${x.base_asset}/${x.quote_asset}`})));
+  $("symbol-options").replaceChildren(...(state.catalog[market] || []).map(x => node("option", {value:x.instrument_id || x.symbol, label:`${x.name} · ${x.base_asset}/${x.quote_asset}`})));
   const selected = selectedAsset();
-  $("target-preview").textContent = selected ? `${selected.symbol} · ${market === "api" ? "现货" : "合约 USDⓈ-M"}` : state.catalogError[market] || "选择实际交易对后开始研究";
+  $("target-preview").textContent = selected ? `${selected.instrument_id || selected.symbol} · ${marketLabel(parsed.venue, parsed.market, true)}` : state.catalogError[market] || "选择实际交易对后开始研究";
   if (!state.catalog[market]) loadCatalog(market).catch(() => {});
   renderRecent();
 }
@@ -86,16 +109,26 @@ async function loadCatalog(market, force = false) {
   if (state.catalog[market] && !force) return;
   if (state.catalogError[market] === "正在读取币种…") return;
   state.catalogError[market] = "正在读取币种…";
-  try { const result = await api(`/symbols?market=${encodeURIComponent(market)}`); state.catalog[market] = result.symbols; delete state.catalogError[market]; }
+  const parsed = parseMarketValue(market);
+  const path = parsed.venue === "binance"
+    ? `/symbols?market=${encodeURIComponent(parsed.market)}`
+    : `/symbols?market=${encodeURIComponent(parsed.market)}&venue=${encodeURIComponent(parsed.venue)}`;
+  try { const result = await api(path); state.catalog[market] = result.symbols; delete state.catalogError[market]; }
   catch (e) { state.catalogError[market] = e.message; }
   if ($("market").value !== market || !isAsset()) return;
-  $("symbol-options").replaceChildren(...(state.catalog[market] || []).map(x => node("option", { value: x.symbol, label: `${x.name} · ${x.base_asset}/${x.quote_asset}` })));
+  $("symbol-options").replaceChildren(...(state.catalog[market] || []).map(x => node("option", { value: x.instrument_id || x.symbol, label: `${x.name} · ${x.base_asset}/${x.quote_asset}` })));
   const chosen = selectedAsset();
-  $("target-preview").textContent = chosen ? `${chosen.symbol} · ${market === "api" ? "现货" : "合约 USDⓈ-M"}` : state.catalogError[market] || "请选择有效交易对";
+  $("target-preview").textContent = chosen ? `${chosen.instrument_id || chosen.symbol} · ${marketLabel(parsed.venue, parsed.market, true)}` : state.catalogError[market] || "请选择有效交易对";
   visible("catalog-retry", isAsset() && !!state.catalogError[market]);
+  visible("switch-okx-fapi", shouldOfferOkxSwitch(market));
 }
 function renderRecent() {
-  $("recent-assets").replaceChildren(...state.recent.slice(0, 5).map(x => node("button", { type: "button", onClick: () => { $("symbol").value = x.symbol; $("market").value = x.market; saveDraft(); loadCatalog(x.market).then(updateScope); } }, `${x.symbol} · ${x.market === "api" ? "现货" : "合约"}`)));
+  $("recent-assets").replaceChildren(...state.recent.slice(0, 5).map(x => {
+    const venue = x.venue || "binance";
+    const opt = marketOptionValue(venue, x.market);
+    const label = `${venue === "okx" ? (x.instrument_id || x.symbol) : x.symbol} · ${marketLabel(venue, x.market)}`;
+    return node("button", { type: "button", onClick: () => { $("symbol").value = x.instrument_id || x.symbol; $("market").value = opt; saveDraft(); loadCatalog(opt).then(updateScope); } }, label);
+  }));
 }
 function modelReady() {
   if (state.config?.profile === "demo") return true;
@@ -113,7 +146,10 @@ async function startResearch(event) {
     if (!$("symbol").value.trim()) { inputError("请选择一个币种。"); $("symbol").focus(); return; }
     const asset = selectedAsset();
     if (!asset) { inputError(state.catalogError[$("market").value] || "请选择目录中的有效币种或交易对。"); $("symbol").focus(); return; }
-    target = { kind: "asset", symbol: asset.symbol, market: $("market").value };
+    const parsed = parseMarketValue($("market").value);
+    target = parsed.venue === "okx"
+      ? { kind: "asset", symbol: asset.symbol, market: parsed.market, venue: "okx", ...(asset.instrument_id ? { instrument_id: asset.instrument_id } : {}) }
+      : { kind: "asset", symbol: asset.symbol, market: parsed.market };
   }
   if (!modelReady()) { switchView("settings"); settingsMessage("先连接模型，研究草稿已保留。"); return; }
   const payload = { mode: state.mode, target, question: state.mode === "topic" ? $("topic-question").value.trim() : "" };
@@ -126,7 +162,7 @@ async function startResearch(event) {
     const session = await api("/research/sessions", { ...payload, request_id: command.createId });
     const run = await api(`/research/sessions/${encodeURIComponent(session.session_id)}/turns`, { action: "initial", request_id: command.turnId });
     writeLocal("product.pending-new", null);
-    if (target.kind === "asset") { state.recent = [target, ...state.recent.filter(x => x.symbol !== target.symbol || x.market !== target.market)].slice(0, 5); writeLocal("product.recent", state.recent); renderRecent(); }
+    if (target.kind === "asset") { state.recent = [target, ...state.recent.filter(x => x.symbol !== target.symbol || x.market !== target.market || (x.venue || "binance") !== (target.venue || "binance") || (x.instrument_id || "") !== (target.instrument_id || ""))].slice(0, 5); writeLocal("product.recent", state.recent); renderRecent(); }
     if (selection === state.selection && state.view === "research") await openSession(session.session_id, run.run_id, true);
     else toast("新研究已开始，可在历史中打开。");
   } catch (e) { inputError(e.message); }
@@ -303,12 +339,15 @@ function populateEndpoint() {
   visible("custom-service", !endpoint); $("endpoint-name").value = endpoint?.name || ""; $("endpoint-url").value = endpoint?.base_url || "";
   $("endpoint-key").value = ""; $("endpoint-model").value = endpoint?.model || ""; $("key-state").textContent = endpoint?.has_key ? "已保存，留空保留" : "";
   $("model-options").replaceChildren(...(endpoint?.models || []).map(m => node("option", { value: m })));
-  $("structured-output").checked = !!endpoint?.structured_output; $("endpoint-concurrency").value = endpoint?.max_concurrency || 3;
+  $("endpoint-reasoning").value = ["none", "low", "medium", "high"].includes(endpoint?.reasoning_effort) ? endpoint.reasoning_effort : "medium";
+  $("structured-output").checked = !!endpoint?.structured_output;
+  $("fallback-verified").checked = !!endpoint?.fallback_verified;
+  $("endpoint-concurrency").value = endpoint?.max_concurrency || 3;
   $("unified-model").checked = !endpoint || !state.config.llm.endpoints.some(e => e.has_key) || state.config.llm.agents.every(a => a.endpoint === endpoint.name && a.model === endpoint.model);
 }
 function endpointDraft() {
   const chosen = state.config.llm.endpoints.find(e => e.name === $("model-service").value);
-  return { name: chosen?.name || $("endpoint-name").value.trim(), base_url: $("endpoint-url").value.trim(), model: $("endpoint-model").value.trim(), api_key: $("endpoint-key").value.trim() || null, structured_output: $("structured-output").checked, max_concurrency: Number($("endpoint-concurrency").value), use_for_all_roles: $("unified-model").checked };
+  return { name: chosen?.name || $("endpoint-name").value.trim(), base_url: $("endpoint-url").value.trim(), model: $("endpoint-model").value.trim(), api_key: $("endpoint-key").value.trim() || null, reasoning_effort: $("endpoint-reasoning").value || "medium", structured_output: $("structured-output").checked, fallback_verified: $("fallback-verified").checked, max_concurrency: Number($("endpoint-concurrency").value), use_for_all_roles: $("unified-model").checked };
 }
 async function saveModel(event) {
   event.preventDefault(); const body = endpointDraft();
@@ -341,6 +380,41 @@ function renderSources() {
   }));
 }
 async function saveSettings(event, path, body, message) { event.preventDefault(); try { await api(path, body); settingsMessage(message); } catch (e) { settingsMessage(e.message); } }
+async function switchToOkxPerpetual() {
+  $("market").value = "okx:fapi";
+  saveDraft();
+  await loadCatalog("okx:fapi", true);
+  updateScope();
+  toast("已切换至 OKX 永续（okx:fapi）");
+}
+async function runNetworkDiagnostics() {
+  const btn = $("run-network-diag");
+  const out = $("network-diag-output");
+  btn.disabled = true;
+  settingsMessage("正在检测行情与官方源连通性…");
+  try {
+    const diag = await api("/diagnostics/network");
+    const lines = [];
+    if (Array.isArray(diag.summary_messages) && diag.summary_messages.length) {
+      lines.push(...diag.summary_messages);
+    }
+    if (diag.recommended_contract_venue) {
+      lines.push(`推荐合约入口：${diag.recommended_contract_venue === "okx" ? "OKX 永续 (okx:fapi)" : "Binance 合约 (fapi)"}`);
+    }
+    const endpoints = diag.endpoints || {};
+    Object.entries(endpoints).forEach(([name, entry]) => {
+      const code = entry?.http_status ? ` (HTTP ${entry.http_status})` : "";
+      lines.push(`${name}: ${entry?.status || "unknown"}${code} - ${entry?.message || ""}`);
+    });
+    out.textContent = lines.join("\n");
+    visible("network-diag-output", true);
+    settingsMessage("网络连通性检测完成。");
+  } catch (e) {
+    settingsMessage(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
 $("new-research-toggle").addEventListener("click", () => { visible("research-form", $("research-form").hidden); if (!$("research-form").hidden) (state.mode === "topic" ? $("topic-question") : $("symbol")).focus(); });
 document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => switchView(b.dataset.view)));
 $("mode-report").addEventListener("click", () => setMode("report")); $("mode-topic").addEventListener("click", () => setMode("topic"));
@@ -348,6 +422,8 @@ $("link-asset").addEventListener("change", () => { saveDraft(); updateScope(); }
 $("symbol").addEventListener("input", () => { saveDraft(); inputError(); updateScope(); });
 $("market").addEventListener("change", () => { saveDraft(); loadCatalog($("market").value, true).then(updateScope); });
 $("topic-question").addEventListener("input", saveDraft); $("catalog-retry").addEventListener("click", () => loadCatalog($("market").value, true));
+$("switch-okx-fapi").addEventListener("click", () => switchToOkxPerpetual().catch(e => toast(e.message)));
+$("run-network-diag").addEventListener("click", () => runNetworkDiagnostics().catch(() => {}));
 $("research-form").addEventListener("submit", startResearch); $("connect-model").addEventListener("click", () => switchView("settings"));
 $("show-example").addEventListener("click", showExample); $("empty-example").addEventListener("click", showExample);
 $("back-to-draft").addEventListener("click", () => switchView("research")); $("refresh-history").addEventListener("click", () => loadHistory().catch(e => toast(e.message)));

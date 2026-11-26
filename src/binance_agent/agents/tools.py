@@ -7,8 +7,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import time
-from collections.abc import Awaitable, Callable
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,7 +21,9 @@ from pydantic import BaseModel, Field, ValidationError
 from ..indicators import ta
 from ..market.snapshot import build_market_snapshot
 from .budget import BudgetPersistenceError
+from .call_guard import compute_call_fingerprint, current_call_guard
 from .confidence import calibrate_confidence
+from .context import stable_json
 from .state import AnalystReport, StrategyAdvice
 from .validation import (
     DataQualityReport,
@@ -48,6 +54,8 @@ class ToolInvocationResult(BaseModel):
 class MarketSnapshotInput(BaseModel):
     symbol: str
     market: str = "fapi"
+    venue: str = "binance"
+    instrument_id: str | None = None
 
 
 class MarketSnapshotOutput(BaseModel):
@@ -57,6 +65,7 @@ class MarketSnapshotOutput(BaseModel):
 class IntelSnapshotInput(BaseModel):
     symbol: str
     research_question: str = ""
+    venue: str = "binance"
 
 
 class IntelSnapshotOutput(BaseModel):
@@ -148,28 +157,76 @@ class ToolRegistry:
         data: BaseModel | None = None
         try:
             data = tool.input_model.model_validate(payload)
-            operation = tool.handler(data, context or {})
-            output = (
-                await operation
-                if tool.timeout_s is None
-                else await asyncio.wait_for(operation, timeout=tool.timeout_s)
-            )
-            output = tool.output_model.model_validate(output)
-            return ToolInvocationResult(
-                tool=name,
-                ok=True,
-                latency_ms=_elapsed_ms(started),
-                input=data.model_dump(mode="json"),
-                output=output.model_dump(mode="json"),
-                errors=[],
-            )
+            args = data.model_dump(mode="json")
+            tool_context = context or {}
+            guard = current_call_guard()
+            fingerprint = ""
+            run_id = ""
+            if guard is not None:
+                from .collaboration import current_scope
+
+                scope = current_scope()
+                run_id = scope.run_id if scope else ""
+                evidence = {
+                    key: value.model_dump(mode="json") if isinstance(value, BaseModel) else value
+                    for key, value in tool_context.items()
+                    if value is None
+                    or isinstance(value, (str, int, float, bool, list, tuple, dict, BaseModel))
+                }
+                if name in {"market_snapshot", "intel_snapshot"} and scope is not None:
+                    evidence.update(run_id=run_id, revision=scope.revision)
+                evidence_hash = hashlib.sha256(stable_json(evidence).encode("utf-8")).hexdigest()
+                fingerprint = compute_call_fingerprint("tool", f"tool:{name}", args, evidence_hash)
+            async with guard.admit(fingerprint) if guard is not None else nullcontext() as hit:
+                if hit is not None:
+                    return ToolInvocationResult(
+                        tool=name,
+                        ok=False,
+                        latency_ms=0.0,
+                        input=args,
+                        output={
+                            "duplicate_blocked": True,
+                            "fingerprint": fingerprint,
+                            "first_call_ref": hit.first_call_ref,
+                            "cached_output": hit.result_payload,
+                        },
+                        errors=[
+                            {
+                                "category": "duplicate_blocked",
+                                "message": "duplicate tool call blocked in same session",
+                            }
+                        ],
+                    )
+                operation = tool.handler(data, tool_context)
+                output = (
+                    await operation
+                    if tool.timeout_s is None
+                    else await asyncio.wait_for(operation, timeout=tool.timeout_s)
+                )
+                output_payload = tool.output_model.model_validate(output).model_dump(mode="json")
+                if guard is not None:
+                    await guard.record_success(
+                        fingerprint,
+                        kind="tool",
+                        name=f"tool:{name}",
+                        run_id=run_id,
+                        call_ref=f"{name}:{uuid.uuid4().hex}",
+                        result_payload=output_payload,
+                    )
+                return ToolInvocationResult(
+                    tool=name,
+                    ok=True,
+                    latency_ms=_elapsed_ms(started),
+                    input=args,
+                    output=output_payload,
+                )
         except BudgetPersistenceError:
             raise
         except Exception as exc:
             category = _classify_error(exc)
             error = ToolErrorInfo(category=category, message=_error_message(exc, category))
             fallback_output = tool.fallback(data, str(exc)) if tool.fallback else None
-            output_payload = (
+            fallback_payload: dict[str, Any] | None = (
                 tool.output_model.model_validate(fallback_output).model_dump(mode="json")
                 if fallback_output is not None
                 else None
@@ -179,7 +236,7 @@ class ToolRegistry:
                 ok=False,
                 latency_ms=_elapsed_ms(started),
                 input=data.model_dump(mode="json") if data is not None else payload,
-                output=output_payload,
+                output=fallback_payload,
                 errors=[error.model_dump(mode="json")],
             )
 
@@ -247,7 +304,18 @@ async def _market_snapshot_tool(
     if client is None:
         raise ToolDependencyError("rest_client is required")
     builder = context.get("build_market_snapshot", build_market_snapshot)
-    snapshot = await builder(client, data.symbol.upper())
+    kwargs: dict[str, Any] = {}
+    if data.instrument_id:
+        try:
+            sig = inspect.signature(builder)
+            params = sig.parameters
+            if "instrument_id" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["instrument_id"] = data.instrument_id
+        except (TypeError, ValueError):
+            pass
+    snapshot = await builder(client, data.symbol.upper(), **kwargs)
     return MarketSnapshotOutput(market_snapshot=_model_dump(snapshot))
 
 
@@ -259,20 +327,37 @@ async def _intel_snapshot_tool(
     aggregator = context.get("aggregator")
     if aggregator is None:
         raise ToolDependencyError("aggregator is required")
-    if data.research_question:
-        try:
-            snapshot = await aggregator.gather(
-                data.symbol.upper(), research_question=data.research_question
-            )
-        except TypeError as exc:
-            # Third-party/test aggregators may still expose the original
-            # one-argument contract; built-in providers support the optional
-            # question for relevance ranking before applying the news cap.
-            if "research_question" not in str(exc):
-                raise
+    gather_kwargs: dict[str, Any] = {}
+    params: Mapping[str, Any]
+    try:
+        params = inspect.signature(aggregator.gather).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+    if data.research_question and ("research_question" in params or has_var_kw):
+        gather_kwargs["research_question"] = data.research_question
+    if data.venue != "binance" and ("venue" in params or has_var_kw):
+        gather_kwargs["venue"] = data.venue
+    try:
+        snapshot = await aggregator.gather(data.symbol.upper(), **gather_kwargs)
+    except TypeError as exc:
+        # Third-party/test aggregators may still expose the original
+        # one-argument contract; built-in providers support optional
+        # question/venue filtering before applying caps.
+        if "research_question" not in str(exc) and "venue" not in str(exc):
+            raise
+        if "venue" in gather_kwargs and "research_question" in gather_kwargs:
+            try:
+                snapshot = await aggregator.gather(
+                    data.symbol.upper(), research_question=data.research_question
+                )
+            except TypeError as inner_exc:
+                if "research_question" not in str(inner_exc):
+                    raise
+                snapshot = await aggregator.gather(data.symbol.upper())
+        else:
             snapshot = await aggregator.gather(data.symbol.upper())
-    else:
-        snapshot = await aggregator.gather(data.symbol.upper())
     return IntelSnapshotOutput(intel_snapshot=_model_dump(snapshot))
 
 

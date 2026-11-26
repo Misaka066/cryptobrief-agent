@@ -170,11 +170,13 @@ def test_config_view_no_key_plaintext() -> None:
             "base_url",
             "model",
             "models",
+            "reasoning_effort",
             "structured_output",
             "fallback_verified",
             "max_concurrency",
             "has_key",
         }
+        assert e["reasoning_effort"] == "medium"
         assert e["structured_output"] is False
         assert "api_key" not in e and "api_key_ref" not in e
 
@@ -201,17 +203,17 @@ def test_runtime_config_for_uses_endpoint_timeout() -> None:
     legacy_keys = {"timeout_s", "max_retries", "structured_output"}
     assert {key: technical[key] for key in legacy_keys} == {
         "timeout_s": 45.0,
-        "max_retries": 2,
+        "max_retries": 7,
         "structured_output": False,
     }
     assert {key: synth[key] for key in legacy_keys} == {
         "timeout_s": 90.0,
-        "max_retries": 2,
+        "max_retries": 7,
         "structured_output": False,
     }
     assert {key: funding[key] for key in legacy_keys} == {
         "timeout_s": 45.0,
-        "max_retries": 2,
+        "max_retries": 7,
         "structured_output": False,
     }
 

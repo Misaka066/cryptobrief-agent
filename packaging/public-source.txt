@@ -22,6 +22,7 @@ docs/images/topic-preview.jpg
 docs/packaging.md
 docs/release-plan.md
 docs/releases/v0.3.0a1.md
+docs/releases/v0.3.0a2.md
 docs/research/architecture.md
 docs/research/collaboration.md
 docs/research/demo-and-resume.md
@@ -46,6 +47,7 @@ pyproject.toml
 src/binance_agent/__init__.py
 src/binance_agent/agents/__init__.py
 src/binance_agent/agents/budget.py
+src/binance_agent/agents/call_guard.py
 src/binance_agent/agents/collaboration.py
 src/binance_agent/agents/confidence.py
 src/binance_agent/agents/context.py
@@ -101,6 +103,7 @@ src/binance_agent/infra/async_cleanup.py
 src/binance_agent/infra/bounded_http.py
 src/binance_agent/infra/file_io.py
 src/binance_agent/infra/logging.py
+src/binance_agent/infra/network_diag.py
 src/binance_agent/infra/paths.py
 src/binance_agent/infra/profiles.py
 src/binance_agent/infra/retry.py
@@ -111,6 +114,7 @@ src/binance_agent/infra/startup_errors.py
 src/binance_agent/intel/__init__.py
 src/binance_agent/intel/aggregator.py
 src/binance_agent/intel/base.py
+src/binance_agent/intel/body_filter.py
 src/binance_agent/intel/content.py
 src/binance_agent/intel/evidence.py
 src/binance_agent/intel/models.py
@@ -132,18 +136,22 @@ src/binance_agent/llm/registry.py
 src/binance_agent/main.py
 src/binance_agent/market/__init__.py
 src/binance_agent/market/cache.py
+src/binance_agent/market/okx_client.py
 src/binance_agent/market/rate_limiter.py
 src/binance_agent/market/rest_client.py
 src/binance_agent/market/snapshot.py
 src/binance_agent/market/ws_manager.py
 src/binance_agent/research_demo.py
 tests/conftest.py
+tests/test_active_deadline_and_resume.py
 tests/test_agent_runtime.py
 tests/test_agents_nodes.py
 tests/test_akshare_provider.py
 tests/test_alert_store.py
 tests/test_binance_deriv_provider.py
+tests/test_body_relevance_filter.py
 tests/test_calibration_api.py
+tests/test_call_fingerprint_guard.py
 tests/test_checkpoint_resume.py
 tests/test_checkpoint_sqlite_v2.py
 tests/test_collaboration.py
@@ -161,6 +169,7 @@ tests/test_demo_profile.py
 tests/test_desktop_shell.py
 tests/test_desktop_ui_security.py
 tests/test_desktop_ui_trace.py
+tests/test_deterministic_fallback_reports.py
 tests/test_eval_calibration.py
 tests/test_eval_cli.py
 tests/test_eval_stats.py
@@ -182,6 +191,7 @@ tests/test_llm_registry.py
 tests/test_local_security.py
 tests/test_market.py
 tests/test_multi_news_sources.py
+tests/test_network_diag.py
 tests/test_network_proxy.py
 tests/test_news_content.py
 tests/test_news_evidence.py
@@ -192,8 +202,10 @@ tests/test_persistent_checkpoint.py
 tests/test_planner_refetch.py
 tests/test_product_reports.py
 tests/test_profiles.py
+tests/test_reasoning_effort_and_fallback.py
 tests/test_reddit_provider.py
 tests/test_referee.py
+tests/test_remediation_contracts.py
 tests/test_research_api.py
 tests/test_research_budget.py
 tests/test_research_context.py
@@ -224,6 +236,7 @@ tests/test_semantic_eval.py
 tests/test_server_runs.py
 tests/test_settings.py
 tests/test_strategy_planner.py
+tests/test_topic_date_anchoring_and_polish.py
 tests/test_typed_tools.py
 tests/test_validation.py
 tests/test_windows_smoke.py

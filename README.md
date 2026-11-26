@@ -6,7 +6,7 @@
 
 ## 下载与首次使用
 
-`0.3.0a1` 是未签名预览版，分发目标为 **Windows x64** 和 **macOS Apple Silicon arm64**。对应平台包、源码版本、SHA-256 与许可文件放在同一 GitHub prerelease 中。候选进度和实际验收证据见[发布计划](docs/release-plan.md)；仅以已发布 Release 为可下载版本。
+`0.3.0a2` 是未签名预览版，分发目标为 **Windows x64** 和 **macOS Apple Silicon arm64**。对应平台包、源码版本、SHA-256 与许可文件放在同一 GitHub prerelease 中。候选进度和实际验收证据见[发布计划](docs/release-plan.md)；仅以已发布 Release 为可下载版本。
 
 1. 下载适合平台的包，解压到可写目录；macOS 将应用放到 Applications。
 2. 打开“设置 → 模型连接”，选择服务，填写该服务的密钥与模型，保存后回到研究草稿。

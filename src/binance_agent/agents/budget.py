@@ -17,9 +17,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+import anyio
+
 
 class BudgetExceeded(RuntimeError):
     """在外部请求前报告请求数、费用或截止时间预算已经耗尽。"""
+
+
+class BudgetDeadlineInterrupted(BudgetExceeded):
+    """时限耗尽后由用户续跑,继续使用新的时间片。"""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(f"run deadline exceeded ({reason})")
 
 
 class BudgetPersistenceError(RuntimeError):
@@ -87,8 +97,10 @@ class RunBudget:
         *,
         max_requests: int | None = None,
         max_cost_usd: float | None = None,
-        deadline_s: float | None = None,
+        deadline_s: float | None = 600.0,
         deadline_at: float | datetime | None = None,
+        wall_deadline_s: float | None = None,
+        wall_deadline_at: float | datetime | None = None,
         endpoint_concurrency: int = 2,
         endpoint_prices: dict[str, dict[str, float]] | None = None,
         endpoint_pool: EndpointPool | None = None,
@@ -111,19 +123,25 @@ class RunBudget:
             for v in prices.values()
         ):
             raise ValueError("prices must be finite and nonnegative")
-        self.deadline_at: float | None
-        if deadline_at is not None:
-            self.deadline_at = (
-                deadline_at.timestamp() if isinstance(deadline_at, datetime) else float(deadline_at)
+        self.active_deadline_s = None if deadline_s is None else max(0.0, deadline_s)
+        self.wall_deadline_s = wall_deadline_s
+        self.wall_deadline_at: float | None = (
+            time.time() + max(0.0, wall_deadline_s) if wall_deadline_s is not None else None
+        )
+        if wall_deadline_at is not None:
+            self.wall_deadline_at = (
+                wall_deadline_at.timestamp()
+                if isinstance(wall_deadline_at, datetime)
+                else float(wall_deadline_at)
             )
-            self._deadline_clock = "wall"
-        elif deadline_s is not None:
-            # Wall time survives checkpoint/restart; monotonic time does not.
-            self.deadline_at = time.time() + max(0.0, deadline_s)
-            self._deadline_clock = "wall"
-        else:
-            self.deadline_at = None
-            self._deadline_clock = "monotonic"
+        elif deadline_at is not None:
+            self.deadline_at = deadline_at
+        self._active_elapsed_s = 0.0
+        self._paused_wait_s = 0.0
+        self._in_flight_requests = 0
+        self._cooldown_waiters = 0
+        self._last_tick_mono = time.monotonic()
+        self.last_interrupt_reason: str | None = None
         self.endpoint_pool = endpoint_pool or EndpointPool(
             endpoint_concurrency=endpoint_concurrency
         )
@@ -138,8 +156,34 @@ class RunBudget:
         self.cost_usd: float | None = 0.0
         self._persistence_failed = False
 
-    def _now(self) -> float:
-        return time.time() if self._deadline_clock == "wall" else time.monotonic()
+    @property
+    def deadline_at(self) -> float | None:
+        return self.wall_deadline_at
+
+    @deadline_at.setter
+    def deadline_at(self, value: float | datetime | None) -> None:
+        """兼容以绝对墙钟期限替换整轮期限的旧接口。"""
+        self.active_deadline_s = None
+        self.wall_deadline_at = value.timestamp() if isinstance(value, datetime) else value
+
+    def _advance_clock(self) -> None:
+        now = time.monotonic()
+        elapsed = max(0.0, now - self._last_tick_mono)
+        self._last_tick_mono = now
+        if self._cooldown_waiters > 0 and self._in_flight_requests == 0:
+            self._paused_wait_s += elapsed
+        else:
+            self._active_elapsed_s += elapsed
+
+    @contextlib.contextmanager
+    def _waiting_for_endpoint(self) -> Iterator[None]:
+        self._advance_clock()
+        self._cooldown_waiters += 1
+        try:
+            yield
+        finally:
+            self._advance_clock()
+            self._cooldown_waiters -= 1
 
     def _notify(self) -> None:
         if self._on_change is None:
@@ -153,16 +197,45 @@ class RunBudget:
             raise BudgetPersistenceError("budget checkpoint failed; execution stopped") from exc
 
     def remaining_s(self) -> float | None:
-        """返回距离截止时间的剩余秒数;无期限返回 None,已过期返回 0。"""
-        if self.deadline_at is None:
-            return None
-        return max(0.0, self.deadline_at - self._now())
+        """返回当前两个时限中最早耗尽的剩余秒数。"""
+        active = self.remaining_active_s()
+        wall = self.remaining_wall_s()
+        if active is None:
+            return wall
+        return active if wall is None else min(active, wall)
 
-    def _check_deadline(self) -> None:
+    def remaining_active_s(self) -> float | None:
+        self._advance_clock()
+        if self.active_deadline_s is None:
+            return None
+        return max(0.0, self.active_deadline_s - self._active_elapsed_s)
+
+    def remaining_wall_s(self) -> float | None:
+        if self.wall_deadline_at is None:
+            return None
+        return max(0.0, self.wall_deadline_at - time.time())
+
+    def check_deadline(self, *, wall_only: bool = False) -> None:
         if self._persistence_failed:
             raise BudgetPersistenceError("budget checkpoint failed; execution stopped")
-        if self.deadline_at is not None and self._now() >= self.deadline_at:
-            raise BudgetExceeded("run deadline exceeded")
+        if self.remaining_wall_s() == 0:
+            self.last_interrupt_reason = "wall_deadline"
+            raise BudgetDeadlineInterrupted(self.last_interrupt_reason)
+        if not wall_only and self.remaining_active_s() == 0:
+            self.last_interrupt_reason = "active_deadline"
+            raise BudgetDeadlineInterrupted(self.last_interrupt_reason)
+
+    def extend_deadline_for_resume(
+        self, *, active_deadline_s: float | None = None, wall_deadline_s: float | None = None
+    ) -> None:
+        """从当前累计用量起发放指定的续跑时间片。"""
+        self._advance_clock()
+        if active_deadline_s is not None:
+            self.active_deadline_s = self._active_elapsed_s + max(0.0, active_deadline_s)
+        if wall_deadline_s is not None:
+            self.wall_deadline_s = wall_deadline_s
+            self.wall_deadline_at = time.time() + max(0.0, wall_deadline_s)
+        self.last_interrupt_reason = None
 
     async def reserve(
         self,
@@ -183,7 +256,7 @@ class RunBudget:
         if fixed_cost_usd is not None and (not math.isfinite(fixed_cost_usd) or fixed_cost_usd < 0):
             raise ValueError("tool cost must be finite and nonnegative")
         async with self._lock:
-            self._check_deadline()
+            self.check_deadline()
             if self.max_requests is not None and self.requests_reserved >= self.max_requests:
                 raise BudgetExceeded("run request budget exhausted")
             estimate = self._cost_for(
@@ -222,30 +295,31 @@ class RunBudget:
             self._notify()
         started = time.monotonic()
         acquired = False
+        admitted = False
         try:
-            remaining = self.remaining_s()
-            if remaining is not None and remaining <= 0:
-                raise BudgetExceeded("run deadline exceeded")
-            if remaining is None:
+            self.check_deadline(wall_only=True)
+            with (
+                self._waiting_for_endpoint(),
+                anyio.move_on_after(self.remaining_wall_s()) as wall_wait,
+            ):
                 await semaphore.acquire()
-            else:
-                await asyncio.wait_for(semaphore.acquire(), timeout=remaining)
-            acquired = True
-            # Keep the acquired permit while cooling down. Re-acquiring it here
-            # would leak a permit and deadlock the endpoint after a 429.
-            while delay := max(0.0, self._cooldown_until.get(endpoint, 0.0) - time.monotonic()):
-                remaining = self.remaining_s()
-                if remaining is not None and delay >= remaining:
-                    raise BudgetExceeded(
-                        "run deadline exceeded while waiting for endpoint cooldown"
+                acquired = True
+                # Keep the acquired permit through all cooldown extensions.
+                while delay := max(0.0, self._cooldown_until.get(endpoint, 0.0) - time.monotonic()):
+                    self.check_deadline(wall_only=True)
+                    wall_remaining = self.remaining_wall_s()
+                    await asyncio.sleep(
+                        delay if wall_remaining is None else min(delay, wall_remaining)
                     )
-                await asyncio.sleep(delay)
-            self._check_deadline()
+            if wall_wait.cancelled_caught:
+                self.last_interrupt_reason = "wall_deadline"
+                raise BudgetDeadlineInterrupted(self.last_interrupt_reason)
+            self.check_deadline()
             if self.max_cost_usd is not None and self.cost_committed_usd > self.max_cost_usd:
                 raise BudgetExceeded("monetary budget exhausted during admission")
             record["wait_ms"] = round((time.monotonic() - started) * 1000, 2)
             self._notify()
-            return AttemptReservation(
+            reservation = AttemptReservation(
                 id=attempt_id,
                 endpoint=endpoint,
                 logical_task=logical_task,
@@ -255,22 +329,23 @@ class RunBudget:
                 acquired=True,
                 record=record,
             )
+            self._advance_clock()
+            self._in_flight_requests += 1
+            admitted = True
+            return reservation
         except asyncio.CancelledError:
-            if acquired:
-                semaphore.release()
-            with contextlib.suppress(Exception):
+            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
                 await self._mark_not_sent(record, "cancelled")
             raise
-        except (TimeoutError, asyncio.TimeoutError) as exc:
-            if acquired:
-                semaphore.release()
-            await self._mark_not_sent(record, "deadline")
-            raise BudgetExceeded("run deadline exceeded") from exc
+        except BudgetDeadlineInterrupted as exc:
+            await self._mark_not_sent(record, exc.reason)
+            raise
         except Exception:
-            if acquired:
-                semaphore.release()
             await self._mark_not_sent(record, "admission_error")
             raise
+        finally:
+            if acquired and not admitted:
+                semaphore.release()
 
     async def _mark_not_sent(self, record: dict[str, Any], reason: str) -> None:
         async with self._lock:
@@ -344,6 +419,8 @@ class RunBudget:
                 self._notify()
         finally:
             if reservation.acquired and reservation.semaphore is not None:
+                self._advance_clock()
+                self._in_flight_requests = max(0, self._in_flight_requests - 1)
                 reservation.semaphore.release()
                 reservation.acquired = False
 
@@ -380,13 +457,20 @@ class RunBudget:
         端点冷却保存剩余秒数以跨进程恢复;尚为 pending 的尝试在 from_snapshot
         中转成 unknown,不能据旧快照认定请求未发送或费用为零。
         """
+        self._advance_clock()
         return {
             "version": 1,
             "max_requests": self.max_requests,
             "max_cost_usd": self.max_cost_usd,
             "cost_committed_usd": self.cost_committed_usd,
             "deadline_at": self.deadline_at,
-            "deadline_clock": self._deadline_clock,
+            "deadline_clock": "wall" if self.deadline_at is not None else "monotonic",
+            "active_deadline_s": self.active_deadline_s,
+            "active_elapsed_s": self._active_elapsed_s,
+            "paused_wait_s": self._paused_wait_s,
+            "wall_deadline_s": self.wall_deadline_s,
+            "wall_deadline_at": self.wall_deadline_at,
+            "last_interrupt_reason": self.last_interrupt_reason,
             "endpoint_concurrency": self.endpoint_concurrency,
             "endpoint_prices": self.endpoint_prices,
             "requests_reserved": self.requests_reserved,
@@ -417,17 +501,28 @@ class RunBudget:
         pending 尝试统一转成 unknown 并计入已结算数;费用无法确认时保持 None。
         恢复只重建状态,不重发外部请求,也不重新获取旧请求的并发槽。
         """
+        wall_deadline_at = snapshot.get("wall_deadline_at", snapshot.get("deadline_at"))
+        if (
+            "wall_deadline_at" not in snapshot
+            and wall_deadline_at is not None
+            and snapshot.get("deadline_clock") == "monotonic"
+        ):
+            wall_deadline_at = time.time() + max(0.0, wall_deadline_at - time.monotonic())
         budget = cls(
             endpoint_pool=endpoint_pool,
             on_change=on_change,
             max_requests=snapshot.get("max_requests"),
             max_cost_usd=snapshot.get("max_cost_usd"),
-            deadline_at=snapshot.get("deadline_at"),
+            deadline_s=snapshot.get("active_deadline_s"),
+            wall_deadline_s=snapshot.get("wall_deadline_s"),
+            wall_deadline_at=wall_deadline_at,
             endpoint_concurrency=int(snapshot.get("endpoint_concurrency", 2)),
             endpoint_prices=snapshot.get("endpoint_prices") or {},
         )
         budget.cost_committed_usd = float(snapshot.get("cost_committed_usd", 0.0))
-        budget._deadline_clock = str(snapshot.get("deadline_clock", "wall"))
+        budget._active_elapsed_s = float(snapshot.get("active_elapsed_s", 0.0))
+        budget._paused_wait_s = float(snapshot.get("paused_wait_s", 0.0))
+        budget.last_interrupt_reason = snapshot.get("last_interrupt_reason")
         budget.attempts = [
             dict(item) for item in snapshot.get("attempts", []) if isinstance(item, dict)
         ]
@@ -458,4 +553,5 @@ class RunBudget:
                 budget.unknown_cost_requests += 1
                 budget.requests_settled += 1
                 budget.cost_usd = None
+        budget._last_tick_mono = time.monotonic()
         return budget

@@ -25,11 +25,12 @@ _PRICE = 100.0
 class DemoRestClient:
     """只提供本地固定 ticker 的最小 REST client。"""
 
-    def __init__(self, market: str) -> None:
+    def __init__(self, market: str, *, venue: str = "binance") -> None:
         self.market = market
+        self.venue = venue
         self.has_derivatives = market == "fapi"
 
-    async def ticker_24h(self, symbol: str) -> dict[str, str]:
+    async def ticker_24h(self, symbol: str, **_kwargs: Any) -> dict[str, str]:
         return _ticker(symbol)
 
     async def aclose(self) -> None:
@@ -50,7 +51,9 @@ class DemoMarketData:
         # 仅用于测试/trace 观测总调用量,不能参与场景决策。
         self._calls: dict[tuple[str, str], int] = {}
 
-    async def build_snapshot(self, client: DemoRestClient, symbol: str) -> MarketSnapshot:
+    async def build_snapshot(
+        self, client: DemoRestClient, symbol: str, *, instrument_id: str | None = None
+    ) -> MarketSnapshot:
         symbol = symbol.upper()
         request_id = DEMO_REQUEST_ID.get()
         if request_id is None:
@@ -60,17 +63,32 @@ class DemoMarketData:
         calls_key = (client.market, symbol)
         self._calls[calls_key] = self._calls.get(calls_key, 0) + 1
         if symbol == "BTCUSDT":
-            return _complete_snapshot(symbol, client.market)
-        if symbol in {"ETHUSDT", "SOLUSDT"}:
+            snap = _complete_snapshot(symbol, client.market)
+        elif symbol in {"ETHUSDT", "SOLUSDT"}:
             if key not in self._awaiting_refetch:
                 self._awaiting_refetch.add(key)
-                return _incomplete_snapshot(symbol, client.market)
-
-            self._awaiting_refetch.discard(key)
-            if symbol == "ETHUSDT":
-                return _complete_snapshot(symbol, client.market)
-            raise RuntimeError("demo scripted market refetch failure")
-        return _incomplete_snapshot(symbol, client.market)
+                snap = _incomplete_snapshot(symbol, client.market)
+            else:
+                self._awaiting_refetch.discard(key)
+                if symbol == "ETHUSDT":
+                    snap = _complete_snapshot(symbol, client.market)
+                else:
+                    raise RuntimeError("demo scripted market refetch failure")
+        else:
+            snap = _incomplete_snapshot(symbol, client.market)
+        if getattr(client, "venue", "binance") == "okx":
+            base = symbol.removesuffix("USDT")
+            okx_inst = instrument_id or (
+                f"{base}-USDT-SWAP" if client.market == "fapi" else f"{base}-USDT"
+            )
+            return snap.model_copy(
+                update={
+                    "venue": "okx",
+                    "instrument_id": okx_inst,
+                    "source_url": "https://www.okx.com",
+                }
+            )
+        return snap
 
     def calls_for(self, symbol: str, market: str = "fapi") -> int:
         return self._calls.get((market, symbol.upper()), 0)

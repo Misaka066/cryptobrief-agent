@@ -10,8 +10,30 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .models import Citation, EvidenceDocument, FactCard, NewsItem
+
+OFFICIAL_DOMAINS = (
+    "sec.gov",
+    "federalreserve.gov",
+    "cftc.gov",
+    "treasury.gov",
+    "bls.gov",
+    "justice.gov",
+    "ecb.europa.eu",
+    "ethereum.org",
+)
+_OFFICIAL_ASSET_RE = re.compile(
+    r"\b(?:virtual\s+(?:assets?|currenc(?:y|ies))|digital\s+(?:assets?|currenc(?:y|ies))|crypto[-\s]?assets?|tokenized|tokenization|blockchain)\b",
+    re.IGNORECASE,
+)
+
+
+def is_official_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in OFFICIAL_DOMAINS)
+
 
 _WORD_RE = re.compile(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", re.IGNORECASE)
 _DATE_RE = re.compile(
@@ -81,8 +103,13 @@ def select_news_candidates(
         haystack = f"{item.title} {item.summary}".lower()
         words = set(_tokens(haystack))
         direct = bool(words & asset_tokens) if asset else bool(words & question_tokens)
-        market = bool(words & _MARKET_TOKENS) or any(
-            phrase in haystack for phrase in _MARKET_PHRASES
+        market = (
+            bool(words & _MARKET_TOKENS)
+            or any(phrase in haystack for phrase in _MARKET_PHRASES)
+            or (
+                (item.source_kind == "official" or is_official_url(item.url))
+                and bool(_OFFICIAL_ASSET_RE.search(haystack))
+            )
         )
         item.relevance = "direct" if direct else "market" if market else "weak"
         relevance_score = {"direct": 2, "market": 1, "weak": 0}[item.relevance]

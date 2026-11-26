@@ -20,7 +20,7 @@ from .rate_limiter import RateLimiter
 logger = logging.getLogger(__name__)
 
 FAPI_BASE = "https://fapi.binance.com"
-SPOT_BASE = "https://api.binance.com"
+SPOT_BASE = "https://data-api.binance.vision"
 _MAX_BACKOFF = 8.0
 BINANCE_KLINE_INTERVALS = frozenset(
     {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"}
@@ -71,6 +71,10 @@ class BinanceRestClient:
         self._client = httpx.AsyncClient(**client_kwargs)
         self._rate_limiter = rate_limiter or RateLimiter()
         self._cache = cache or TTLCache()
+
+    @property
+    def base_url(self) -> str:
+        return str(self._client.base_url).rstrip("/")
 
     async def symbol_catalog(self) -> list[dict[str, str]]:
         """Actual currently trading pairs, shared cache and rate limiter."""

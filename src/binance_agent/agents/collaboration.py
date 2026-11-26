@@ -15,6 +15,7 @@ from langchain_core.runnables.config import set_config_context
 from langgraph.graph import END, START, StateGraph
 
 from ..app.collaboration_store import CollaborationStore
+from .call_guard import SessionCallGuard
 from .context import CompressibleBlock, ContextEnvelope, stable_json
 from .handoff import HandoffContext
 from .runtime import RuntimeResult
@@ -37,6 +38,7 @@ class CollaborationScope:
     analysis_at: str | None = None
     history: list[dict[str, Any]] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)
+    call_guard: SessionCallGuard | None = None
 
     def is_current(self) -> bool:
         """仅当持久 run 仍在 running 且 input_revision 相同时允许继续当前步骤。"""

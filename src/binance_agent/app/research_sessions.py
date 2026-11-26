@@ -17,7 +17,8 @@ from langgraph.types import Overwrite
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sse_starlette.sse import EventSourceResponse
 
-from ..agents.budget import EndpointPool, RunBudget, run_budget_scope
+from ..agents.budget import BudgetDeadlineInterrupted, EndpointPool, RunBudget, run_budget_scope
+from ..agents.call_guard import SessionCallGuard, call_guard_scope
 from ..agents.collaboration import (
     AgentEngine,
     CollaborationScope,
@@ -153,7 +154,13 @@ class RunManager:
             raise SessionConflict("research requires explicit max_requests and deadline_s")
 
     async def new_session_turn(
-        self, symbol: str, market: str, question: str
+        self,
+        symbol: str,
+        market: str,
+        question: str,
+        *,
+        mode: str | None = None,
+        target: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """取得执行槽后在同一事务创建快捷会话及首轮;创建失败回滚并释放槽位。"""
         async with self._command_lock:
@@ -165,7 +172,18 @@ class RunManager:
             launched = False
             try:
                 with self.store.transaction() as db:
-                    session = self.store._create_session(db, symbol, market, uuid.uuid4().hex)
+                    if mode is not None:
+                        session = self.store._create_session(
+                            db,
+                            symbol,
+                            market,
+                            uuid.uuid4().hex,
+                            mode=mode,
+                            target=target,
+                            question=question,
+                        )
+                    else:
+                        session = self.store._create_session(db, symbol, market, uuid.uuid4().hex)
                     response = self.store._start_turn(
                         db, session["session_id"], question, uuid.uuid4().hex, self.fingerprint()
                     )
@@ -297,7 +315,7 @@ class RunManager:
                 await asyncio.sleep(0)
             return response
 
-    def _budget(self, run_id: str) -> RunBudget:
+    def _budget(self, run_id: str, *, resume: bool = False) -> RunBudget:
         """从已存快照恢复累计请求与期限,或为新轮创建预算;每次变更同步记录,失败阻止继续消费。"""
         concurrency = {e.name: e.max_concurrency for e in self.settings.llm.endpoints}
         if concurrency != self.pool.per_endpoint_concurrency:
@@ -309,15 +327,37 @@ class RunManager:
         previous = self.store.budget(run_id)
         if previous:
             budget = RunBudget.from_snapshot(previous, endpoint_pool=self.pool, on_change=callback)
+            if resume and budget.last_interrupt_reason in {"active_deadline", "wall_deadline"}:
+                budget.extend_deadline_for_resume(
+                    active_deadline_s=self.settings.research.deadline_s,
+                    wall_deadline_s=self.settings.research.wall_deadline_s,
+                )
         else:
             budget = RunBudget(
                 max_requests=self.settings.research.max_requests,
                 deadline_s=self.settings.research.deadline_s,
+                wall_deadline_s=self.settings.research.wall_deadline_s,
                 endpoint_pool=self.pool,
                 on_change=callback,
             )
         callback(budget.snapshot())
         return budget
+
+    def _interrupt_deadline(self, run_id: str, budget: RunBudget, reason: str) -> None:
+        budget.last_interrupt_reason = reason
+        snapshot = budget.snapshot()
+        self.store.append_event(run_id, "research_budget", snapshot)
+        self.store.append_event(
+            run_id,
+            "research_progress",
+            {
+                "status": "deadline_interrupted",
+                "reason": reason,
+                "active_elapsed_s": snapshot["active_elapsed_s"],
+                "paused_wait_s": snapshot["paused_wait_s"],
+            },
+        )
+        self.store.status(run_id, "interrupted", "本轮研究已达到时间上限。点击续跑可继续研究")
 
     @staticmethod
     def _conservative(symbol: str, reason: str) -> StrategyAdvice:
@@ -362,9 +402,13 @@ class RunManager:
         """
         session_id: str | None = None
         demo_token: Any = None
+        budget: RunBudget | None = None
+        wall_timer: asyncio.TimerHandle | None = None
+        wall_expired = False
         try:
             run = self.store.run(run_id)
             session_id = run["session_id"]
+            guard = SessionCallGuard(session_id, store=self.store)
             topic = run["record"].get("mode") == "topic"
             graph = self.app.state.graph
             if hasattr(self.engine.checkpointer, "pin_thread"):
@@ -374,10 +418,25 @@ class RunManager:
 
             if self.settings.profile == "demo":
                 demo_token = DEMO_REQUEST_ID.set(run_id)
-            budget = self._budget(run_id)
+            budget = self._budget(run_id, resume=resume)
+            wall_remaining = budget.remaining_wall_s()
+            if wall_remaining is not None and wall_remaining > 0:
+                task = asyncio.current_task()
+                assert task is not None
+
+                def interrupt_at_wall_deadline() -> None:
+                    nonlocal wall_expired
+                    wall_expired = True
+                    task.cancel()
+
+                # Deliver one cancellation so the graph can finish closing its nodes.
+                wall_timer = asyncio.get_running_loop().call_later(
+                    wall_remaining, interrupt_at_wall_deadline
+                )
             with run_budget_scope(budget):
                 initial = run["initial_state"]
                 if initial is None:
+                    budget.check_deadline()
                     session = self.store.session(session_id)
                     initial = await self.prepare(
                         run_id, session["symbol"], session["market"], run["question"]
@@ -394,9 +453,12 @@ class RunManager:
                 while True:
                     run = self.store.run(run_id)
                     revision = run["input_revision"]
-                    if budget.remaining_s() == 0 or (
+                    if (
                         budget.max_requests is not None
                         and budget.requests_reserved >= budget.max_requests
+                    ) or (
+                        budget.max_cost_usd is not None
+                        and budget.cost_committed_usd >= budget.max_cost_usd
                     ):
                         if self.store.finalize(
                             run_id,
@@ -405,11 +467,11 @@ class RunManager:
                             if topic
                             else self._conservative(
                                 initial["symbol"],
-                                "本轮预算或期限已耗尽,最新要求仍有未完成事项;可发起新一轮研究",
+                                "本轮请求或费用预算已耗尽,最新要求仍有未完成事项;可发起新一轮研究",
                             ),
                             report=incomplete_report(
                                 {**run["record"], "input_revision": revision},
-                                "本轮预算或期限已耗尽,最新要求仍有未完成事项;可更新话题开始新一轮",
+                                "本轮请求或费用预算已耗尽,最新要求仍有未完成事项;可更新话题开始新一轮",
                             )
                             if topic
                             else None,
@@ -417,6 +479,7 @@ class RunManager:
                         ):
                             break
                         continue
+                    budget.check_deadline()
                     updates = self.store.updates(run_id, revision)
                     await self.engine.incorporate(session_id, run_id, revision)
                     combined_question = run["question"] + (
@@ -476,11 +539,12 @@ class RunManager:
                         run["fingerprint"],
                         initial.get("analysis_at"),
                         self._history(session_id, run_id),
+                        call_guard=guard,
                     )
                     candidate: Any = None
                     candidate_report: Any = None
                     try:
-                        with collaboration_scope(scope):
+                        with collaboration_scope(scope), call_guard_scope(scope.call_guard):
                             async with _closing_stream(
                                 self.stream_graph(
                                     graph,
@@ -575,18 +639,27 @@ class RunManager:
                         candidate = candidate or self._conservative(
                             initial["symbol"], "没有形成经过最终闸门的结论"
                         )
+                    budget.check_deadline()
                     if self.store.finalize(run_id, revision, candidate, report=candidate_report):
                         break
+        except BudgetDeadlineInterrupted as exc:
+            assert budget is not None
+            self._interrupt_deadline(run_id, budget, exc.reason)
         except asyncio.CancelledError:
-            self.store.status(
-                run_id,
-                "cancelled" if run_id in self.stopping else "interrupted",
-                "用户停止本轮" if run_id in self.stopping else "后端退出,等待手动恢复",
-            )
+            if wall_expired and budget is not None and run_id not in self.stopping:
+                self._interrupt_deadline(run_id, budget, "wall_deadline")
+            else:
+                self.store.status(
+                    run_id,
+                    "cancelled" if run_id in self.stopping else "interrupted",
+                    "用户停止本轮" if run_id in self.stopping else "后端退出,等待手动恢复",
+                )
         except Exception as exc:
             logger.exception("collaborative research interrupted")
             self.store.status(run_id, "interrupted", str(exc))
         finally:
+            if wall_timer is not None:
+                wall_timer.cancel()
             try:
                 if demo_token is not None:
                     from ..demo import DEMO_REQUEST_ID

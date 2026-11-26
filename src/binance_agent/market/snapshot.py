@@ -34,6 +34,7 @@ class Kline(BaseModel):
 class FundingInfo(BaseModel):
     mark_price: float | None = None
     last_funding_rate: float | None = None
+    forecast_funding_rate: float | None = None
     next_funding_time: int | None = None
 
 
@@ -47,6 +48,12 @@ class LongShortRatio(BaseModel):
 class MarketSnapshot(BaseModel):
     symbol: str
     market: str = "fapi"
+    venue: str = "binance"
+    instrument_id: str | None = None
+    base_asset: str | None = None
+    quote_asset: str | None = None
+    source_url: str | None = None
+    source_urls: dict[str, str] = Field(default_factory=dict)
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     klines: dict[str, list[Kline]] = Field(default_factory=dict)
     ticker_24h: dict[str, Any] = Field(default_factory=dict)
@@ -109,6 +116,13 @@ def _klines_with_errors(raw: Any) -> tuple[list[Kline], int]:
     return klines, skipped
 
 
+def _split_symbol(symbol: str) -> tuple[str | None, str | None]:
+    for quote in ("USDT", "USDC", "FDUSD", "BUSD", "USD", "BTC", "ETH", "BNB"):
+        if symbol.endswith(quote) and len(symbol) > len(quote):
+            return symbol[: -len(quote)], quote
+    return None, None
+
+
 async def build_market_snapshot(
     client: BinanceRestClient,
     symbol: str,
@@ -121,7 +135,21 @@ async def build_market_snapshot(
     """
     symbol = symbol.upper()
     intervals = tuple(intervals)
-    snapshot = MarketSnapshot(symbol=symbol, market=client.market)
+    base_asset, quote_asset = _split_symbol(symbol)
+    base_url = getattr(client, "base_url", None)
+    base_url = str(base_url).rstrip("/") if base_url else None
+    spec = getattr(client, "_spec", None)
+    ticker_path = spec.get("ticker") if isinstance(spec, dict) else None
+    source_url = f"{base_url}{ticker_path}?symbol={symbol}" if base_url and ticker_path else None
+    snapshot = MarketSnapshot(
+        symbol=symbol,
+        market=client.market,
+        venue="binance",
+        instrument_id=symbol,
+        base_asset=base_asset,
+        quote_asset=quote_asset,
+        source_url=source_url,
+    )
 
     kline_coros = [client.klines(symbol, iv) for iv in intervals]
     deriv_coros = []
@@ -161,7 +189,20 @@ async def build_market_snapshot(
             snapshot.funding.mark_price = _to_float(premium.get("markPrice"))
             snapshot.funding.last_funding_rate = _to_float(premium.get("lastFundingRate"))
             snapshot.funding.next_funding_time = _to_int(premium.get("nextFundingTime"))
-            if any(value is None for value in snapshot.funding.model_dump().values()):
+            if base_url and snapshot.funding.mark_price is not None:
+                snapshot.source_urls["mark_price"] = (
+                    f"{base_url}/fapi/v1/premiumIndex?symbol={symbol}"
+                )
+            if base_url and snapshot.funding.last_funding_rate is not None:
+                snapshot.source_urls["funding"] = f"{base_url}/fapi/v1/premiumIndex?symbol={symbol}"
+            if any(
+                value is None
+                for value in (
+                    snapshot.funding.mark_price,
+                    snapshot.funding.last_funding_rate,
+                    snapshot.funding.next_funding_time,
+                )
+            ):
                 snapshot.errors.append("premiumIndex: invalid_or_missing_value")
         else:
             snapshot.errors.append("premiumIndex: invalid_payload")
@@ -179,6 +220,10 @@ async def build_market_snapshot(
                     snapshot.errors.append("fundingRate: skipped_invalid_row")
                     continue
                 snapshot.funding.last_funding_rate = rate
+                if base_url:
+                    snapshot.source_urls["funding"] = (
+                        f"{base_url}/fapi/v1/fundingRate?symbol={symbol}&limit=1"
+                    )
                 break
 
         if isinstance(oi, BaseException):
@@ -187,6 +232,10 @@ async def build_market_snapshot(
             snapshot.open_interest = _to_float(oi.get("openInterest"))
             if snapshot.open_interest is None:
                 snapshot.errors.append("openInterest: invalid_value")
+            elif base_url:
+                snapshot.source_urls["open_interest"] = (
+                    f"{base_url}/fapi/v1/openInterest?symbol={symbol}"
+                )
         else:
             snapshot.errors.append("openInterest: invalid_payload")
 
@@ -226,6 +275,10 @@ async def build_market_snapshot(
                         short_account=_to_float(item.get("shortAccount")),
                     )
                 )
+            if base_url and snapshot.long_short_ratio:
+                snapshot.source_urls["long_short_ratio"] = (
+                    f"{base_url}/futures/data/globalLongShortAccountRatio?symbol={symbol}&period=1h&limit=24"
+                )
         else:
             snapshot.errors.append("longShortRatio: invalid_payload")
 
@@ -246,6 +299,8 @@ async def build_market_snapshot(
         }
         if len(snapshot.ticker_24h) != 6:
             snapshot.errors.append("ticker24h: invalid_or_missing_value")
+        if source_url and snapshot.ticker_24h:
+            snapshot.source_urls["ticker"] = source_url
     else:
         snapshot.errors.append("ticker24h: invalid_payload")
 

@@ -1,7 +1,7 @@
 """币安实时价 WebSocket 组合流 + 自动重连。
 
 按 market 选流:合约(fapi)走 wss://fstream.binance.com 的 <sym>@markPrice@1s
-(标记价/资金费率);现货(api)走 wss://stream.binance.com:9443 的 <sym>@ticker(最新价 c)。
+(标记价/资金费率);现货(api)走 wss://data-stream.binance.vision 的 <sym>@ticker(最新价 c)。
 用组合流端点 /stream?streams=...(应对 2026-04-23 旧 URL 下线,未路由连接只收 /public 的问题);
 断线指数退避重连。仅订阅公共行情(无需 Key)。
 """
@@ -21,7 +21,7 @@ from websockets.asyncio.client import connect as ws_connect
 logger = logging.getLogger(__name__)
 
 FSTREAM_BASE = "wss://fstream.binance.com"
-SPOT_STREAM_BASE = "wss://stream.binance.com:9443"
+SPOT_STREAM_BASE = "wss://data-stream.binance.vision"
 _MAX_BACKOFF = 30.0
 
 # 市场规格:WS 基址 + 价格流名(@markPrice 合约 / @ticker 现货)+ 价格字段 + 是否有衍生品

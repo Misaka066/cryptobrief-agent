@@ -7,19 +7,28 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakValueDictionary
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
-from ..infra.retry import parse_retry_after
-from .budget import BudgetExceeded, BudgetPersistenceError, current_run_budget
+from ..infra.retry import DEFAULT_LLM_MAX_RETRIES, parse_retry_after
+from .budget import (
+    BudgetDeadlineInterrupted,
+    BudgetExceeded,
+    BudgetPersistenceError,
+    current_run_budget,
+)
+from .call_guard import compute_call_fingerprint, current_call_guard
 from .context import (
     COMPACTION_PROMPT,
     COUNTING_METHOD,
@@ -33,6 +42,10 @@ from .context import (
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+# Registry models are shared across nodes; drop the capability result with the model.
+_UNSUPPORTED_REASONING_MODELS: WeakValueDictionary[tuple[str, int], BaseChatModel] = (
+    WeakValueDictionary()
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,9 +55,10 @@ class RuntimeModelCandidate:
     model: BaseChatModel
     endpoint: str
     timeout_s: float = 60.0
-    max_retries: int = 1
+    max_retries: int = DEFAULT_LLM_MAX_RETRIES
     structured_output: bool = False
     max_output_tokens: int | None = None
+    reasoning_effort: str | None = None
 
 
 class RuntimeErrorInfo(BaseModel):
@@ -69,6 +83,9 @@ class RuntimeResult(BaseModel):
     budget: dict[str, Any] | None = None
     context_usage: dict[str, Any] = Field(default_factory=dict)
     context_updates: dict[str, Any] = Field(default_factory=dict)
+    duplicate_blocked: bool = False
+    duplicate_fingerprint: str | None = None
+    first_call_ref: str | None = None
 
 
 class AgentRuntime:
@@ -79,8 +96,9 @@ class AgentRuntime:
         candidates: list[RuntimeModelCandidate] | None = None,
         fallbacks: list[BaseChatModel] | None = None,
         timeout_s: float = 60.0,
-        max_retries: int = 1,
+        max_retries: int = DEFAULT_LLM_MAX_RETRIES,
         structured_output: bool = False,
+        reasoning_effort: str | None = None,
         context_policy: ContextPolicy | dict[str, Any] | None = None,
         context_cache: dict[str, Any] | None = None,
     ) -> None:
@@ -101,6 +119,7 @@ class AgentRuntime:
                     timeout_s=timeout_s,
                     max_retries=max(0, max_retries),
                     structured_output=structured_output,
+                    reasoning_effort=reasoning_effort,
                 )
                 for index, model in enumerate([llm, *(fallbacks or [])])
             ]
@@ -137,6 +156,7 @@ class AgentRuntime:
                     fallback_data,
                     json_mode=True,
                     output_validator=output_validator,
+                    logical_payload=payload,
                 ),
             )
         return await self._invoke(
@@ -170,7 +190,12 @@ class AgentRuntime:
                 agent,
                 payload,
                 lambda prepared: self._invoke(
-                    agent, system_prompt, prepared, {"text": fallback_text}, json_mode=False
+                    agent,
+                    system_prompt,
+                    prepared,
+                    {"text": fallback_text},
+                    json_mode=False,
+                    logical_payload=payload,
                 ),
             )
         return await self._invoke(
@@ -204,6 +229,8 @@ class AgentRuntime:
                 value = counter(messages)
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                     return value, "adapter_offline"
+            except (BudgetDeadlineInterrupted, BudgetPersistenceError):
+                raise
             except Exception:
                 pass
         return sum(len(str(m.content).encode("utf-8")) + 256 for m in messages), COUNTING_METHOD
@@ -255,7 +282,7 @@ class AgentRuntime:
                     except (TypeError, ValueError):
                         value = None
                     cached = {"response": value, "failure_reason": None}
-                except BudgetPersistenceError:
+                except (BudgetDeadlineInterrupted, BudgetPersistenceError):
                     raise
                 except Exception as exc:
                     cached = {"response": None, "failure_reason": _classify_error(exc)}
@@ -283,6 +310,90 @@ class AgentRuntime:
         return None
 
     async def _invoke(
+        self,
+        agent: str,
+        system_prompt: str,
+        payload: dict[str, Any] | ContextEnvelope,
+        fallback_data: dict[str, Any],
+        *,
+        json_mode: bool,
+        output_validator: Callable[[dict[str, Any]], None] | None = None,
+        logical_payload: dict[str, Any] | ContextEnvelope | None = None,
+    ) -> RuntimeResult:
+        guard = current_call_guard()
+        if guard is None:
+            return await self._invoke_model(
+                agent,
+                system_prompt,
+                payload,
+                fallback_data,
+                json_mode=json_mode,
+                output_validator=output_validator,
+            )
+
+        from .collaboration import current_scope
+
+        scope = current_scope()
+        source = payload if logical_payload is None else logical_payload
+        effective_payload = source.render() if isinstance(source, ContextEnvelope) else source
+        if logical_payload is not None and scope is not None:
+            # Participant dispatch adds a new command ID and its own prior output on
+            # every call. The logical input and turn context define evidence identity.
+            effective_payload = {
+                "input": effective_payload,
+                "root_question": scope.root_question,
+                "turn_question": scope.question,
+                "user_updates": scope.updates,
+                "revision": scope.revision,
+                "analysis_at": scope.analysis_at,
+                "history": scope.history,
+                "config_fingerprint": scope.fingerprint,
+            }
+        role = re.sub(r":r\d+$", "", agent)
+        guard_args: dict[str, Any] = {
+            "system_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
+            "json_mode": json_mode,
+        }
+        if self._candidates[0].reasoning_effort is not None:
+            guard_args["reasoning_effort"] = self._candidates[0].reasoning_effort
+        fingerprint = compute_call_fingerprint(
+            "node",
+            role,
+            guard_args,
+            hashlib.sha256(stable_json(effective_payload).encode("utf-8")).hexdigest(),
+        )
+        async with guard.admit(fingerprint) as hit:
+            if scope is not None and not scope.is_current():
+                return RuntimeResult(data=fallback_data, error_category="input_superseded")
+            if hit is not None:
+                return RuntimeResult(
+                    **hit.result_payload,
+                    ok=True,
+                    budget=_budget_snapshot(),
+                    duplicate_blocked=True,
+                    duplicate_fingerprint=fingerprint,
+                    first_call_ref=hit.first_call_ref,
+                )
+            result = await self._invoke_model(
+                agent,
+                system_prompt,
+                payload,
+                fallback_data,
+                json_mode=json_mode,
+                output_validator=output_validator,
+            )
+            if result.ok:
+                await guard.record_success(
+                    fingerprint,
+                    kind="node",
+                    name=role,
+                    run_id=scope.run_id if scope is not None else "",
+                    call_ref=f"{agent}:{uuid.uuid4().hex}",
+                    result_payload=result.model_dump(include={"data", "text"}),
+                )
+            return result
+
+    async def _invoke_model(
         self,
         agent: str,
         system_prompt: str,
@@ -357,6 +468,8 @@ class AgentRuntime:
             # A materially reduced request after a provider's smaller-window rejection
             # gets one separate attempt, even when ordinary retries are disabled.
             reduced_retry = False
+            reasoning_key = (candidate.endpoint, id(candidate.model))
+            has_reasoning = bool(_reasoning_bindings(candidate.reasoning_effort))
             while attempt <= max(0, candidate.max_retries) or reduced_retry:
                 reduced_retry = False
                 attempts += 1
@@ -365,16 +478,32 @@ class AgentRuntime:
                 usage.input_tokens_after, usage.counting_method = self._count_messages(
                     candidate, messages
                 )
+                retry_delay_s = (
+                    min(70.0, 0.8 * 2 ** min(attempt, 7)) if attempt < candidate.max_retries else 0
+                )
+                skip_reasoning = not has_reasoning or reasoning_key in _UNSUPPORTED_REASONING_MODELS
                 try:
-                    text, tokens = await self._ainvoke_text(
-                        candidate,
-                        messages,
-                        json_mode=json_mode,
-                        logical_task=agent,
-                        attempt_kind="invoke",
-                    )
+                    # Compatibility retries stay inside this logical attempt.
+                    while True:
+                        try:
+                            text, tokens = await self._ainvoke_text(
+                                candidate,
+                                messages,
+                                json_mode=json_mode,
+                                logical_task=agent,
+                                retry_delay_s=retry_delay_s,
+                                skip_reasoning=skip_reasoning,
+                            )
+                            break
+                        except Exception as exc:
+                            if skip_reasoning or not _is_reasoning_rejection(
+                                exc, _classify_error(exc)
+                            ):
+                                raise
+                            _UNSUPPORTED_REASONING_MODELS[reasoning_key] = candidate.model
+                            skip_reasoning = True
                     _merge_token_usage(token_usage, tokens)
-                except BudgetPersistenceError:
+                except (BudgetDeadlineInterrupted, BudgetPersistenceError):
                     raise
                 except Exception as exc:
                     category = _classify_error(exc)
@@ -412,7 +541,13 @@ class AgentRuntime:
                                 attempt += 1
                                 continue
                         break  # deterministic rejection: never resend identical input
-                    if category in {"budget", "auth", "content_policy", "model_not_found"}:
+                    if category in {
+                        "budget",
+                        "auth",
+                        "content_policy",
+                        "model_not_found",
+                        "bad_request",
+                    }:
                         break
                     attempt += 1
                     continue
@@ -463,8 +598,13 @@ class AgentRuntime:
                     )
                 )
                 try:
-                    repaired_text, repair_usage = await self._repair_json(agent, candidate, text)
-                except BudgetPersistenceError:
+                    repaired_text, repair_usage = await self._repair_json(
+                        agent,
+                        candidate,
+                        text,
+                        retry_delay_s=retry_delay_s,
+                    )
+                except (BudgetDeadlineInterrupted, BudgetPersistenceError):
                     raise
                 except Exception as exc:
                     category = _classify_error(exc)
@@ -486,6 +626,7 @@ class AgentRuntime:
                         "auth",
                         "content_policy",
                         "model_not_found",
+                        "bad_request",
                     }:
                         break
                     attempt += 1
@@ -538,6 +679,8 @@ class AgentRuntime:
         json_mode: bool = False,
         logical_task: str = "runtime",
         attempt_kind: str = "invoke",
+        retry_delay_s: float = 0,
+        skip_reasoning: bool = False,
     ) -> tuple[str, dict[str, int]]:
         """执行一个实际模型请求,返回去除 think 块的文本及供应商 token usage。
 
@@ -563,6 +706,12 @@ class AgentRuntime:
         bindings: dict[str, Any] = {"max_tokens": output_limit}
         if json_mode and candidate.structured_output:
             bindings["response_format"] = {"type": "json_object"}
+        reasoning_bindings = (
+            _reasoning_bindings(candidate.reasoning_effort)
+            if attempt_kind == "invoke" and not skip_reasoning
+            else {}
+        )
+        bindings.update(reasoning_bindings)
         runnable: Any = candidate.model.bind(**bindings)
         budget = current_run_budget()
         reservation = None
@@ -584,7 +733,7 @@ class AgentRuntime:
                 remaining = budget.remaining_s()
                 if remaining is not None:
                     if remaining <= 0:
-                        raise BudgetExceeded("run deadline exceeded")
+                        budget.check_deadline()
                     timeout = min(timeout, remaining)
             sent = True
             response = await asyncio.wait_for(runnable.ainvoke(messages), timeout=timeout)
@@ -592,24 +741,48 @@ class AgentRuntime:
             if reservation is not None and budget is not None:
                 await budget.settle(reservation, outcome="cancelled", possibly_billed=sent)
             raise
-        except Exception as exc:
+        except BudgetDeadlineInterrupted:
             if reservation is not None and budget is not None:
-                category = _classify_error(exc)
+                await budget.settle(
+                    reservation, outcome="error" if sent else "not_sent", possibly_billed=sent
+                )
+            raise
+        except Exception as exc:
+            category = _classify_error(exc)
+            # A rejected optional parameter can be removed immediately.
+            delay = (
+                0
+                if reasoning_bindings and _is_reasoning_rejection(exc, category)
+                else _retry_after_seconds(exc) or 0
+            )
+            if category in {"rate_limit", "network", "timeout", "http_5xx"}:
+                delay = max(delay, retry_delay_s)
+            if reservation is not None and budget is not None:
                 await budget.settle(
                     reservation,
                     outcome="error" if sent else "not_sent",
                     possibly_billed=sent,
                     error_category=category,
-                    retry_after_s=_retry_after_seconds(exc),
+                    retry_after_s=delay,
                 )
+                if sent:
+                    budget.check_deadline()
+            elif retry_delay_s and delay > 0:
+                await asyncio.sleep(delay)
             raise
         usage = _extract_token_usage(response)
         if reservation is not None and budget is not None:
             await budget.settle(reservation, usage=usage, outcome="ok")
+            budget.check_deadline()
         return _content_to_text(response.content), usage
 
     async def _repair_json(
-        self, agent: str, candidate: RuntimeModelCandidate, text: str
+        self,
+        agent: str,
+        candidate: RuntimeModelCandidate,
+        text: str,
+        *,
+        retry_delay_s: float = 0,
     ) -> tuple[str, dict[str, int]]:
         """用同一候选模型修复一次非法 JSON;这也是独立登记的预算请求。"""
         messages = [
@@ -622,8 +795,39 @@ class AgentRuntime:
             HumanMessage(content=text),
         ]
         return await self._ainvoke_text(
-            candidate, messages, json_mode=True, logical_task=agent, attempt_kind="repair"
+            candidate,
+            messages,
+            json_mode=True,
+            logical_task=agent,
+            attempt_kind="repair",
+            retry_delay_s=retry_delay_s,
         )
+
+
+def _reasoning_bindings(effort: str | None) -> dict[str, Any]:
+    if effort == "none":
+        return {"extra_body": {"thinking": {"type": "disabled"}}}
+    if effort in ("low", "medium", "high"):
+        return {"reasoning_effort": effort}
+    return {}
+
+
+def _is_reasoning_rejection(exc: Exception, category: str) -> bool:
+    if category != "bad_request":
+        return False
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "reasoning_effort",
+            "thinking",
+            "extra_body",
+            "unknown",
+            "unrecognized",
+            "unsupported",
+            "invalid",
+        )
+    )
 
 
 class ContextLengthExceeded(ValueError):
@@ -759,7 +963,7 @@ def _classify_error(exc: BaseException) -> str:
             raw = json.dumps(body, ensure_ascii=False, default=str) if body is not None else ""
             if "content_policy_violation" in raw or "content_policy" in raw:
                 return "content_policy"
-            return "llm_error"
+            return "bad_request"
         if isinstance(exc, openai.InternalServerError):
             return "http_5xx"
         if isinstance(exc, openai.APITimeoutError):
@@ -804,6 +1008,7 @@ def _safe_error_message(category: str) -> str:
         "network": "LLM network request failed",
         "http_5xx": "LLM provider returned a server error",
         "content_policy": "LLM provider rejected the request",
+        "bad_request": "LLM provider rejected the request parameters",
     }
     return labels.get(category, "LLM request failed")
 

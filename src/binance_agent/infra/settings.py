@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..agents.context import ContextPolicy
+from .retry import DEFAULT_LLM_MAX_RETRIES
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -26,6 +27,7 @@ else:  # Python 3.10
 _ENV_CONFIG = "BINANCE_AGENT_CONFIG"
 StrategyPlannerMode = Literal["off", "deterministic", "llm_shadow", "llm_enforce"]
 ProfileName = Literal["default", "demo", "demo-live"]
+ReasoningEffort = Literal["none", "low", "medium", "high"]
 OutcomeKlineInterval = Literal[
     "1m",
     "3m",
@@ -91,7 +93,8 @@ class LlmEndpoint(BaseModel):
     models: list[str] = Field(default_factory=list)  # 可选模型列表(UI 下拉;空则仅 model)
     temperature: float = 0.3
     timeout: int = 60
-    max_retries: int = 2
+    max_retries: int = DEFAULT_LLM_MAX_RETRIES
+    reasoning_effort: ReasoningEffort = "medium"
     # 仅当端点确认支持 OpenAI response_format=json_object 时开启;默认关,
     # 避免不支持的第三方兼容端点收到该参数返回 400 触发降级。
     structured_output: bool = False
@@ -148,6 +151,7 @@ class ResearchConfig(BaseModel):
     # Explicit operator values: do not guess provider latency/cost before probing.
     max_requests: int | None = Field(default=None, ge=1, le=500)
     deadline_s: float | None = Field(default=None, gt=0, le=3600)
+    wall_deadline_s: float = Field(default=3600.0, gt=0, le=86400)
     input_mode: Literal["title", "summary", "evidence"] = "evidence"
     workflow: Literal["single", "multi_no_debate", "multi_debate"] = "multi_debate"
 

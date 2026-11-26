@@ -489,6 +489,7 @@ async def test_desktop_api_disables_generated_docs_but_keeps_ui_and_business_rou
         ("GET", "/"),
         ("GET", "/health"),
         ("GET", "/health/deps"),
+        ("GET", "/diagnostics/network"),
         ("GET", "/snapshot"),
         ("GET", "/intel"),
         ("GET", "/runs/{run_id}/evidence/{evidence_id}"),
