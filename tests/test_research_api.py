@@ -89,7 +89,7 @@ async def test_research_api_persists_body_separately_and_exposes_citation(
         document = await client.get(f"/runs/{run_id}/evidence/{evidence_id}")
         assert document.json()["text"] == body
         assert (await client.get(f"/runs/{run_id}/evidence/not-real")).status_code == 404
-        saved = json.loads((tmp_path / "evidence" / f"{run_id}.json").read_text())
+        saved = json.loads((tmp_path / "evidence" / f"{run_id}.json").read_text(encoding="utf-8"))
         assert any(d["text"] == body for d in saved["documents"])
 
 

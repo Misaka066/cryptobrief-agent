@@ -15,6 +15,11 @@ from binance_agent.intel.models import EvidenceDocument, FactCard
 _OUTPUT = Path(__file__).resolve().parents[1] / "output"
 _REAL = _OUTPUT / "flow-real-model-20261126"
 _HOLDOUT = _OUTPUT / "flow-remediation-20261126" / "holdout-inputs.json"
+_TREASURY_CASES = ("jy0364", "jy0768", "jy0916", "jy1006", "jy1193", "jy1933")
+_HAS_REAL_CORPUS = (_REAL / "recent-inputs.json").is_file() and all(
+    (_REAL / f"input-{cid}.json").is_file() for cid in _TREASURY_CASES
+)
+_HAS_HOLDOUT_CORPUS = _HOLDOUT.is_file()
 _FED_RELEASE = "monetary20261124a.htm"
 _LIVE_RELEVANT = {"2026-118", "2026-116", "2026-115", "2026-113"}
 _LIVE_REJECTED = {"2026-117", "2026-114"}
@@ -79,6 +84,10 @@ def _replay(case: dict, *, accepted: set[str], rejected: set[str]) -> None:
         assert validate_fact_citation(fact, {doc.evidence_id: doc})["citation_valid"]
 
 
+@pytest.mark.skipif(
+    not _HAS_REAL_CORPUS,
+    reason="requires local unredistributable output/ replay corpus",
+)
 @pytest.mark.parametrize(
     ("case_id", "accepted", "rejected"),
     [
@@ -94,12 +103,20 @@ def test_replays_treasury_cases(case_id, accepted, rejected):
     _replay(_read(_REAL / f"input-{case_id}.json"), accepted=accepted, rejected=rejected)
 
 
+@pytest.mark.skipif(
+    not _HAS_REAL_CORPUS,
+    reason="requires local unredistributable output/ replay corpus",
+)
 @pytest.mark.parametrize("case_id", ["recent_spot", "recent_topic"])
 def test_replays_recent_sec_and_fed(case_id):
     case = next(case for case in _read(_REAL / "recent-inputs.json") if case["case"] == case_id)
     _replay(case, accepted={"2026-118"}, rejected={_FED_RELEASE})
 
 
+@pytest.mark.skipif(
+    not _HAS_REAL_CORPUS,
+    reason="requires local unredistributable output/ replay corpus",
+)
 @pytest.mark.parametrize(
     ("question", "expected_signal"),
     [
@@ -122,6 +139,10 @@ def test_recent_spot_fed_relevance_depends_on_question(question, expected_signal
         assert expected_signal in decision.matched_signals
 
 
+@pytest.mark.skipif(
+    not _HAS_HOLDOUT_CORPUS,
+    reason="requires local unredistributable output/ holdout corpus",
+)
 @pytest.mark.parametrize(
     ("case_id", "accepted", "rejected"),
     [
