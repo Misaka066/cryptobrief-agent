@@ -1,4 +1,6 @@
-# Binance Agent
+# CryptoBrief Agent
+
+**Local AI crypto research desktop app (read-only, no trading)** — evidence-verified market reports for Binance / OKX and independent regulatory or macro topic research（原名 Binance Agent，当前版本 Python 包名 `binance_agent` 与 `0.3.0a2` 发布包文件名暂保持兼容）。
 
 选择币种，点击“生成研报”，获得结论、条件性建议、关键依据与风险。也可以指定一个话题，持续研究行业、监管或宏观变化。
 
