@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 
+from ..agents.pine import report_pine_script
 from ..agents.reports import AssetTarget, ReportResult, market_report, report_markdown
 
 
@@ -63,3 +64,12 @@ def register_report_routes(app: FastAPI) -> None:
             report_markdown(saved_report(app.state.run_store, run_id)),
             media_type="text/markdown; charset=utf-8",
         )
+
+    @app.get("/runs/{run_id}/report.pine", response_class=PlainTextResponse)
+    async def pine_script(run_id: str) -> PlainTextResponse:
+        report = saved_report(app.state.run_store, run_id)
+        try:
+            script = report_pine_script(report)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return PlainTextResponse(script, media_type="text/plain; charset=utf-8")

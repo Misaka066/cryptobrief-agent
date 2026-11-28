@@ -523,7 +523,9 @@ async def test_desktop_api_disables_generated_docs_but_keeps_ui_and_business_rou
         ("GET", "/reports/example"),
         ("GET", "/runs/{run_id}/report"),
         ("GET", "/runs/{run_id}/report.md"),
+        ("GET", "/runs/{run_id}/report.pine"),
         ("POST", "/config/desktop"),
+        ("POST", "/config/llm/tiers"),
         ("POST", "/config/research"),
     }
     async with httpx.AsyncClient(

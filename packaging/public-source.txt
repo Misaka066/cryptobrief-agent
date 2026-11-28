@@ -23,6 +23,7 @@ docs/packaging.md
 docs/release-plan.md
 docs/releases/v0.3.0a1.md
 docs/releases/v0.3.0a2.md
+docs/releases/v0.3.0a3.md
 docs/research/architecture.md
 docs/research/collaboration.md
 docs/research/demo-and-resume.md
@@ -56,6 +57,7 @@ src/binance_agent/agents/graph.py
 src/binance_agent/agents/handoff.py
 src/binance_agent/agents/nodes.py
 src/binance_agent/agents/output_validation.py
+src/binance_agent/agents/pine.py
 src/binance_agent/agents/preflight.py
 src/binance_agent/agents/prompts.py
 src/binance_agent/agents/reading.py
@@ -199,6 +201,7 @@ tests/test_news_research_graph.py
 tests/test_outcome_store.py
 tests/test_paths.py
 tests/test_persistent_checkpoint.py
+tests/test_pine_export.py
 tests/test_planner_refetch.py
 tests/test_product_reports.py
 tests/test_profiles.py

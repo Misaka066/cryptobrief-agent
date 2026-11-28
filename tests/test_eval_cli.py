@@ -296,3 +296,51 @@ def test_proposal_export_writes_auditable_json_without_applying(tmp_path: Path) 
     assert payload["diagnostic_proposal"]["dataset_fingerprint"]
     assert payload["proposal"] is None
     assert settings.confidence.bucket_caps == {}
+
+
+@pytest.mark.asyncio
+async def test_tag_pending_forwards_cost_parameters(tmp_path: Path) -> None:
+    run = _trade_run("run1", MATURE)
+    run["market_snapshot"] = {
+        "klines": {"1h": [{"high": 1020, "low": 980, "close": 1000} for _ in range(30)]}
+    }
+    store = FileOutcomeStore(tmp_path / "outcomes.jsonl")
+    await tag_pending(
+        settings=_settings(),
+        run_store=_FakeRunStore([run]),
+        outcome_store=store,
+        client_factory=lambda market: _FakeClient(_TARGET_HIT_ROWS),
+        now=NOW,
+        fee_bps=20,
+        slippage_atr=0.2,
+    )
+    [record] = store.list_all()
+    assert record["friction_r"] == round((0.204 + 0.816) / 7, 4)
+    assert record["net_r_realized"] == round(1.1429 - record["friction_r"], 4)
+    assert record["volatility_regime"] == "high"
+
+
+@pytest.mark.parametrize(
+    ("argv", "fee", "slippage"),
+    [
+        ([], 10.0, 0.1),
+        (["--fee-bps", "0", "--slippage-atr", "0"], 0.0, 0.0),
+        (["--fee-bps", "20", "--slippage-atr", "0.25"], 20.0, 0.25),
+    ],
+)
+def test_main_cost_flags_reach_tag_pending(monkeypatch, tmp_path, argv, fee, slippage) -> None:
+    from binance_agent.eval import __main__ as cli
+
+    captured = {}
+
+    async def fake_pending(**kwargs):
+        captured.update(kwargs)
+        return cli.TagSummary()
+
+    monkeypatch.setattr(cli, "load_settings", Settings)
+    monkeypatch.setattr(cli, "load_overrides", lambda: {})
+    monkeypatch.setattr(cli, "resolve_data_path", lambda name: tmp_path / Path(name).name)
+    monkeypatch.setattr(cli, "tag_pending", fake_pending)
+    cli.main(argv)
+    assert captured["fee_bps"] == fee
+    assert captured["slippage_atr"] == slippage

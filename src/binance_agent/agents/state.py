@@ -93,6 +93,10 @@ class StrategyAdvice(BaseModel):
     claims: list[dict[str, Any]] = Field(default_factory=list)
     evidence_gaps: list[str] = Field(default_factory=list)
     evidence_status: str = "legacy_no_original_evidence"
+    invalidation: str | None = None
+    unpaid_risks: list[str] = Field(default_factory=list)
+    counterparty_risk: str | None = None
+    risk_metrics: dict[str, float | None] = Field(default_factory=dict)
     disclaimer: str = DISCLAIMER
 
 
@@ -131,6 +135,7 @@ class AgentState(TypedDict):
     debate_round: int
     max_debate_rounds: int  # 硬上限,防不收敛
     debate_stop_reason: NotRequired[str | None]  # max_rounds / no_new_evidence
+    debate_mode: NotRequired[Literal["two_sided", "devil_advocate", "skipped"] | None]
     research_summary: str | None
     preflight_report: NotRequired[dict[str, Any] | None]
     debate_grounding: NotRequired[dict[str, Any] | None]  # referee 报告(无 reducer,收敛后写一次)

@@ -474,3 +474,43 @@ def test_topic_plan_rejects_invalid_date_ranges(start, end):
                 "end_date": end,
             }
         )
+
+
+async def test_config_role_tiers_and_research_presets(tmp_path, monkeypatch):
+    monkeypatch.setenv("BINANCE_AGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("BINANCE_AGENT_RUNTIME_CONFIG", str(tmp_path / "runtime_config.json"))
+    app = create_research_demo_app()
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client,
+    ):
+        r_tiers = await client.post(
+            "/config/llm/tiers",
+            json={
+                "light_endpoint": "demo",
+                "light_model": "demo-technical",
+                "deep_endpoint": "demo",
+                "deep_model": "demo-strategy_synth",
+            },
+        )
+        assert r_tiers.status_code == 200, r_tiers.text
+        tiers = r_tiers.json()["role_tiers"]
+        assert tiers["light"] == {"endpoint": "demo", "model": "demo-technical"}
+        assert tiers["deep"] == {"endpoint": "demo", "model": "demo-strategy_synth"}
+
+        r_fast = await client.post("/config/research", json={"preset": "fast"})
+        assert r_fast.status_code == 200, r_fast.text
+        fast = r_fast.json()
+        assert fast["max_tasks"] == 3
+        assert fast["max_requests"] == 40
+        assert fast["deadline_s"] == 300.0
+        assert fast["max_debate_rounds"] == 1
+
+        r_std = await client.post("/config/research", json={"preset": "standard"})
+        assert r_std.status_code == 200, r_std.text
+        std = r_std.json()
+        assert std["max_tasks"] == 6
+        assert std["max_requests"] == 100
+        assert std["max_debate_rounds"] == 2

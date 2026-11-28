@@ -12,6 +12,16 @@ from typing import Any
 from ..intel.models import FactCard
 
 OUTPUT_SCHEMA_VERSION = "structured-output-v2"
+_FORBIDDEN_STRATEGY_FIELDS = frozenset(
+    {
+        "confidence_cap",
+        "veto",
+        "risk_gate_result",
+        "policy_version",
+        "bucket_caps",
+        "trade_blocked",
+    }
+)
 
 
 def _enum(data: dict[str, Any], key: str, values: set[str]) -> None:
@@ -53,15 +63,17 @@ def analyst_output(data: dict[str, Any]) -> None:
 
 def strategy_output(data: dict[str, Any]) -> None:
     """校验策略结构及方向/价位一致性:no_trade 无方向和价位,trade 必须给足价位。"""
+    if _FORBIDDEN_STRATEGY_FIELDS.intersection(data):
+        raise ValueError("forbidden_strategy_field")
     _enum(data, "direction", {"long", "short", "neutral"})
     _enum(data, "decision_type", {"trade", "no_trade", "watchlist"})
     confidence_value(data.get("confidence"))
     for key in ("rationale", "no_trade_reason"):
         _text(data, key)
-    for key in ("entry_zone", "stop_loss"):
+    for key in ("entry_zone", "stop_loss", "invalidation", "counterparty_risk"):
         if data.get(key) is not None:
             _text(data, key)
-    for key in ("targets", "reentry_conditions"):
+    for key in ("targets", "reentry_conditions", "unpaid_risks"):
         _strings(data, key)
     if data["decision_type"] == "no_trade":
         if data["direction"] != "neutral" or any(

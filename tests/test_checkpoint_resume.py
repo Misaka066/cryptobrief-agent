@@ -51,7 +51,7 @@ async def test_graph_resume_after_strategy_interrupt_does_not_rerun_successful_n
             responses=[
                 '{"direction":"long","decision_type":"trade","entry_zone":"100",'
                 '"stop_loss":"95","targets":["115"],"confidence":0.8,'
-                '"rationale":"resumed"}'
+                '"invalidation":"跌破 95","rationale":"resumed"}'
             ],
             cancel_first=True,
         ),
@@ -93,7 +93,7 @@ async def test_graph_resume_after_analyst_interrupt_skips_completed_analysts() -
             responses=[
                 '{"direction":"long","decision_type":"trade","entry_zone":"100",'
                 '"stop_loss":"95","targets":["115"],"confidence":0.8,'
-                '"rationale":"resumed"}'
+                '"invalidation":"跌破 95","rationale":"resumed"}'
             ],
         ),
     }

@@ -343,3 +343,33 @@ async def test_binance_funding_source_follows_used_endpoint():
 
 def test_legacy_snapshot_without_source_urls():
     assert MarketSnapshot.model_validate_json('{"symbol":"BTCUSDT"}').source_urls == {}
+
+
+def test_market_report_integrates_and_clears_risk_and_invalidation_fields() -> None:
+    snapshot = MarketSnapshot(symbol="BTCUSDT", market="api", ticker_24h={"lastPrice": "63000"})
+    advice = StrategyAdvice(
+        symbol=snapshot.symbol,
+        direction="long",
+        decision_type="trade",
+        entry_zone="62800-63000",
+        stop_loss="61500",
+        targets=["65500"],
+        confidence=0.72,
+        rationale="现货量价偏强",
+        reentry_conditions=["放量突破 64000 后跟进观察"],
+        invalidation="1h 收盘跌破 61500 则看多失效",
+        unpaid_risks=["下周代币解锁"],
+        counterparty_risk="短线追多盘较集中",
+    )
+    ok_report = market_report(_record(snapshot), advice)
+    assert any("逻辑失效条件:1h 收盘跌破 61500" in item for item in ok_report.conditions)
+    assert any("外部事件风险:下周代币解锁" in item for item in ok_report.risks)
+    assert any("对手盘与拥挤风险:短线追多盘较集中" in item for item in ok_report.risks)
+
+    fb_report = market_report(_record(snapshot), advice, deterministic_gate=True)
+    assert fb_report.advice is not None
+    assert fb_report.advice.invalidation is None
+    assert fb_report.advice.unpaid_risks == []
+    assert fb_report.advice.counterparty_risk is None
+    assert not any("逻辑失效条件" in item for item in fb_report.conditions)
+    assert not any("外部事件风险" in item or "对手盘" in item for item in fb_report.risks)

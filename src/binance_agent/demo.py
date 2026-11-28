@@ -409,6 +409,13 @@ _SCRIPTED_RESPONSES: dict[str, str] = {
         '"source_path":"snapshot_data.funding.last_funding_rate",'
         '"source_value":0.0001,"confidence":0.62}]}'
     ),
+    "demo-devil_advocate": (
+        '{"argument":"即使分析师整体偏多,仍须防范多头拥挤与回撤风险",'
+        '"claims":[{"statement":"当前资金费率为正且需严设止损",'
+        '"evidence":"canonical funding rate",'
+        '"source_path":"snapshot_data.funding.last_funding_rate",'
+        '"source_value":0.0001,"confidence":0.62}]}'
+    ),
     "demo-research_manager": "多空证据均可追溯,固定场景下采用小幅偏多并保留明确止损。",
     "demo-strategy_planner": (
         '{"decision_type":"trade","reason":"离线 shadow 仅记录,不覆盖最终建议"}'
@@ -417,6 +424,9 @@ _SCRIPTED_RESPONSES: dict[str, str] = {
         '{"direction":"long","decision_type":"trade","entry_zone":"99-101",'
         '"stop_loss":"95","targets":["110"],"confidence":0.68,'
         '"rationale":"固定行情完整且证据引用可核验",'
+        '"reentry_conditions":["跌破 95 止损后重新评估"],'
+        '"invalidation":"1h 收盘跌破 95 则看多逻辑失效",'
+        '"unpaid_risks":[],"counterparty_risk":"资金费率温和,多头尚未显著拥挤",'
         '"risk_warnings":["离线场景仅用于演示工程链路"]}'
     ),
 }

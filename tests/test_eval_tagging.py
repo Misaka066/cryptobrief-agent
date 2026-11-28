@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from binance_agent.eval.tagging import (
     NOT_APPLICABLE,
     NOT_ENTERED,
@@ -15,6 +17,7 @@ from binance_agent.eval.tagging import (
     STOP_HIT,
     TARGET_HIT,
     UNEVALUABLE,
+    _snapshot_volatility,
     normalize_klines,
     tag_run,
 )
@@ -240,3 +243,96 @@ def test_normalize_klines_skips_malformed_rows() -> None:
         "close_time": 1999,
     }
     assert rows[1]["open_time"] == 3000
+
+
+@pytest.mark.parametrize(
+    ("high", "low", "close", "outcome", "gross"),
+    [
+        (112, 99, 108, TARGET_HIT, 1.1429),
+        (112, 94, 100, STOP_HIT, -1.0),
+        (108, 99, 105, OPEN, 0.4286),
+    ],
+)
+def test_net_r_preserves_gross_outcomes(high, low, close, outcome, gross) -> None:
+    klines = [_kline(0, high, low, close)]
+    default = tag_run(_run(), klines, window_hours=24)
+    assert default.outcome == outcome
+    assert default.r_realized == gross
+    assert default.friction_r == 0.0146
+    assert default.net_r_realized == round(gross - 0.0146, 4)
+    assert default.volatility_regime is None
+    assert default.policy_version == "ohlc-conservative-v1"
+    for cost in (0.0, -1.0):
+        free = tag_run(_run(), klines, window_hours=24, fee_bps=cost, slippage_atr=cost)
+        assert free.outcome == outcome
+        assert free.r_realized == free.net_r_realized == gross
+        assert free.friction_r == 0.0
+
+
+def test_snapshot_slippage_is_scaled_to_entry_and_forwarded() -> None:
+    run = _run()
+    run["market_snapshot"] = {
+        "klines": {"1h": [{"high": "1020", "low": "980", "close": "1000"} for _ in range(30)]}
+    }
+    record = tag_run(run, [_kline(0, 112, 99, 108)], window_hours=24)
+    assert record.volatility_regime == "high"
+    # 快照 ATR=40,按成交价 102 对齐为 4.08;手续费 0.102,滑点 0.408。
+    assert record.friction_r == round((0.102 + 0.408) / 7, 4)
+    assert record.net_r_realized == round(1.1429 - record.friction_r, 4)
+    for key in ("friction_r", "net_r_realized", "volatility_regime"):
+        assert record.append_kwargs()[key] == getattr(record, key)
+    free = tag_run(run, [_kline(0, 112, 99, 108)], window_hours=24, fee_bps=0, slippage_atr=0)
+    assert free.net_r_realized == free.r_realized
+    assert free.friction_r == 0
+
+
+@pytest.mark.parametrize(
+    ("pct", "regime"),
+    [
+        (0.32, "low"),
+        (0.33, "normal"),
+        (0.67, "normal"),
+        (0.68, "high"),
+        (None, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        ("bad", None),
+    ],
+)
+def test_snapshot_regime_boundaries(monkeypatch, pct, regime) -> None:
+    monkeypatch.setattr(
+        "binance_agent.eval.tagging.ta.summarize",
+        lambda *args: {"atr_percentile": pct, "atr14": 4, "close": 100},
+    )
+    run = {
+        "market_snapshot": {
+            "klines": {"1h": [{"high": 102, "low": 98, "close": 100} for _ in range(30)]}
+        }
+    }
+    assert _snapshot_volatility(run, 200) == (regime, 8)
+    assert _snapshot_volatility(run, None) == (regime, 4)
+
+
+@pytest.mark.parametrize(
+    "rows", [[], [{}] * 29, [{}] * 30, [None] * 30, [{"high": "bad", "low": 98, "close": 100}] * 30]
+)
+def test_missing_or_invalid_snapshot_has_no_slippage(rows) -> None:
+    run = _run()
+    run["market_snapshot"] = {"klines": {"1h": rows}}
+    record = tag_run(run, [_kline(0, 112, 99, 108)], window_hours=24)
+    assert record.volatility_regime is None
+    assert record.friction_r == 0.0146
+
+
+@pytest.mark.parametrize(
+    ("advice", "klines"),
+    [
+        ({"decision_type": "no_trade"}, []),
+        ({}, []),
+        ({}, [_kline(0, 98, 96, 97)]),
+    ],
+)
+def test_non_entered_outcomes_have_no_net_r(advice, klines) -> None:
+    record = tag_run(_run(**advice), klines, window_hours=24)
+    assert record.friction_r is None
+    assert record.net_r_realized is None

@@ -167,3 +167,29 @@ async def test_final_verifier_wrong_boolean_is_unknown_and_conservative() -> Non
     assert result["final_advice"].direction == "neutral"
     assert result["final_advice"].confidence <= 0.35
     assert model.calls == 1
+
+
+@pytest.mark.parametrize(
+    "forbidden_key",
+    [
+        "confidence_cap",
+        "veto",
+        "risk_gate_result",
+        "policy_version",
+        "bucket_caps",
+        "trade_blocked",
+    ],
+)
+def test_strategy_output_rejects_forbidden_risk_override_fields(forbidden_key: str) -> None:
+    payload: dict[str, Any] = {
+        "direction": "long",
+        "decision_type": "trade",
+        "entry_zone": "100",
+        "stop_loss": "95",
+        "targets": ["115"],
+        "confidence": 0.7,
+        "invalidation": "1h 收盘跌破 95",
+        forbidden_key: 0.99 if forbidden_key == "confidence_cap" else True,
+    }
+    with pytest.raises(ValueError, match="forbidden_strategy_field"):
+        strategy_output(payload)

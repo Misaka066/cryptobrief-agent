@@ -65,7 +65,7 @@ def _fakes(
                 or (
                     '{"direction":"long","decision_type":"trade","entry_zone":"100",'
                     '"stop_loss":"95","targets":["115"],"confidence":0.85,'
-                    '"rationale":"planner action test"}'
+                    '"invalidation":"跌破 95","rationale":"planner action test"}'
                 )
             ]
         ),

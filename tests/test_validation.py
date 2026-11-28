@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
+
+import pytest
 
 from binance_agent.agents.state import AnalystReport, StrategyAdvice
 from binance_agent.agents.validation import (
+    DataQualityReport,
     _extract_prices,
     apply_quality_and_risk_gates,
     build_data_quality_report,
+    evaluate_risk_gate,
+    independent_analyst_groups,
     validate_advice,
 )
 
@@ -132,6 +137,7 @@ def test_data_quality_degrades_confidence_when_most_intel_sources_fail() -> None
         stop_loss="95",
         targets=["115"],
         confidence=0.75,
+        reentry_conditions=["跌破关键支撑后重新评估"],
     )
     gated = apply_quality_and_risk_gates(advice, report, {}, [], _complete_market_snapshot())
     assert gated.decision_type == "trade"
@@ -226,6 +232,7 @@ def test_risk_gate_parses_thousands_separators_in_price_strings() -> None:
         stop_loss="95,000",
         targets=["110,000"],
         confidence=0.75,
+        reentry_conditions=["跌破关键支撑后重新评估"],
     )
     gated = apply_quality_and_risk_gates(
         advice,
@@ -378,6 +385,7 @@ def test_gate_allows_prices_within_plausible_range() -> None:
         stop_loss="95",
         targets=["115"],
         confidence=0.75,
+        reentry_conditions=["跌破关键支撑后重新评估"],
     )
     gated = apply_quality_and_risk_gates(
         advice,
@@ -433,3 +441,245 @@ def test_gate_skips_when_no_price_anchor() -> None:
         {"klines": {"1h": []}, "ticker_24h": {}},
     )
     assert not any("偏差过大" in w for w in gated.risk_warnings)
+
+
+def _geometry_advice(**updates: Any) -> StrategyAdvice:
+    data: dict[str, Any] = {
+        "symbol": "BTCUSDT",
+        "direction": "long",
+        "entry_zone": "100",
+        "stop_loss": "98",
+        "targets": ["104"],
+        "confidence": 0.8,
+        "invalidation": "跌破关键支撑",
+    }
+    data.update(updates)
+    return StrategyAdvice(**data)
+
+
+def _geometry_market(atr: float = 2.0, scale: float = 1.0) -> dict[str, Any]:
+    return {
+        "klines": {
+            "1h": [
+                {
+                    "high": (100 + atr / 2) * scale,
+                    "low": (100 - atr / 2) * scale,
+                    "close": 100 * scale,
+                }
+                for _ in range(40)
+            ]
+        },
+        "ticker_24h": {"lastPrice": "100", "quoteVolume": "10000000"},
+    }
+
+
+def _geometry_reports() -> list[AnalystReport]:
+    return [AnalystReport(analyst="a", stance="bullish", confidence=0.8)]
+
+
+@pytest.mark.parametrize("scale", [1.0, 10.0])
+def test_stop_atr_veto_preserves_prior_warnings_and_metrics(scale: float) -> None:
+    advice = _geometry_advice(stop_loss="99.5", targets=["100.6"])
+    gate = evaluate_risk_gate(advice, _geometry_market(scale=scale), {}, _geometry_reports())
+    assert gate.veto
+    assert gate.reason == "止损距离过窄"
+    assert gate.metrics["stop_in_atr"] == 0.25
+    assert any("风险收益比" in w for w in gate.warnings)
+    assert len(gate.reentry_conditions) == 2
+    gated = apply_quality_and_risk_gates(
+        advice,
+        DataQualityReport(),
+        {},
+        _geometry_reports(),
+        pre_computed_risk_gate=gate,
+    )
+    assert gated.decision_type == "no_trade"
+    assert gated.risk_metrics == gate.metrics
+    assert gated.risk_metrics is not gate.metrics
+
+
+@pytest.mark.parametrize(
+    ("direction", "entry", "stop", "target", "chase"),
+    [
+        ("long", "104", "102", "108", 2.0),
+        ("short", "96", "98", "92", 2.0),
+        ("long", "96", "94", "100", -2.0),
+        ("short", "104", "106", "100", -2.0),
+        ("long", "103", "101", "107", 1.5),
+    ],
+)
+def test_chase_atr_is_directional(
+    direction: str,
+    entry: str,
+    stop: str,
+    target: str,
+    chase: float,
+) -> None:
+    advice = _geometry_advice(
+        direction=direction,
+        entry_zone=entry,
+        stop_loss=stop,
+        targets=[target],
+    )
+    gate = evaluate_risk_gate(advice, _geometry_market(), {}, [])
+    assert not gate.veto
+    assert gate.metrics["chase_atr"] == chase
+    assert any("追高风险" in w for w in gate.warnings) == (chase > 1.5)
+    if chase > 1.5:
+        assert gate.decision_type == "watchlist"
+        assert gate.confidence_cap == 0.45
+
+
+@pytest.mark.parametrize(
+    ("direction", "stop", "targets"),
+    [("long", "98", ["106", "101"]), ("short", "102", ["94", "99"])],
+)
+def test_first_target_cannot_hide_behind_distant_target(
+    direction: str,
+    stop: str,
+    targets: list[str],
+) -> None:
+    gate = evaluate_risk_gate(
+        _geometry_advice(direction=direction, stop_loss=stop, targets=targets),
+        _geometry_market(),
+        {},
+        [],
+    )
+    assert not gate.veto
+    assert gate.decision_type == "watchlist"
+    assert gate.confidence_cap == 0.45
+    assert gate.metrics["reward_risk_t1"] == 0.5
+    assert gate.metrics["reward_risk_avg"] == 1.75
+    assert any("第一目标风险收益比" in w for w in gate.warnings)
+
+
+def test_friction_caps_without_narrow_stop_veto() -> None:
+    gate = evaluate_risk_gate(
+        _geometry_advice(stop_loss="99.8", targets=["100.4"]),
+        _geometry_market(atr=0.2),
+        {},
+        _geometry_reports(),
+    )
+    assert not gate.veto
+    assert gate.metrics["stop_in_atr"] == 1.0
+    assert gate.metrics["cost_r"] == 0.6
+    assert gate.decision_type == "watchlist"
+    assert gate.confidence_cap == 0.45
+    assert any("交易摩擦" in w for w in gate.warnings)
+
+
+@pytest.mark.parametrize("qvol", [0, 4_999_999, 5_000_000, -1, None])
+def test_liquidity_only_caps_without_forcing_watchlist(qvol: float | None) -> None:
+    market = _geometry_market()
+    market["ticker_24h"]["quoteVolume"] = qvol
+    gate = evaluate_risk_gate(_geometry_advice(), market, {}, _geometry_reports())
+    low = qvol is not None and 0 <= qvol < 5_000_000
+    assert gate.decision_type is None
+    assert gate.confidence_cap == (0.55 if low else None)
+    assert any("成交额偏低" in w for w in gate.warnings) == low
+    assert gate.metrics.get("quote_volume_24h") == qvol
+
+
+@pytest.mark.parametrize("direction", ["long", "short"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_independent_opposite_majority(direction: str, shared: bool) -> None:
+    support: Literal["bullish", "bearish"] = "bullish" if direction == "long" else "bearish"
+    oppose: Literal["bullish", "bearish"] = "bearish" if direction == "long" else "bullish"
+    reports = [
+        AnalystReport(analyst="a", stance=oppose, confidence=0.8, data_sources=["x"]),
+        AnalystReport(
+            analyst="b", stance=oppose, confidence=0.8, data_sources=["x" if shared else "y"]
+        ),
+        AnalystReport(analyst="c", stance=support, confidence=0.8, data_sources=["z"]),
+    ]
+    advice = _geometry_advice(
+        direction=direction,
+        confidence=0.6,
+        stop_loss="98" if direction == "long" else "102",
+        targets=["104"] if direction == "long" else ["96"],
+    )
+    gate = evaluate_risk_gate(advice, _geometry_market(), {}, reports)
+    assert gate.confidence_cap == (0.55 if shared else 0.45)
+    assert gate.decision_type == (None if shared else "watchlist")
+    assert any("多数独立" in w for w in gate.warnings) == (not shared)
+    assert any("分析师分歧大" in w for w in gate.warnings)
+
+
+def test_shared_groups_transitive_and_empty_sources_separate() -> None:
+    reports = [
+        AnalystReport(analyst=str(i), data_sources=sources)
+        for i, sources in enumerate([["x"], ["y"], ["x", "y"], [], []])
+    ]
+    groups = independent_analyst_groups(reports)
+    assert sorted(len(g) for g in groups) == [1, 1, 3]
+
+
+def test_unpaid_risks_cap_and_trim_warning() -> None:
+    gate = evaluate_risk_gate(
+        _geometry_advice(unpaid_risks=[" ", " 解锁 ", "监管", "宏观", "其他"]),
+        _geometry_market(),
+        {},
+        _geometry_reports(),
+    )
+    assert gate.confidence_cap == 0.55
+    assert gate.decision_type is None
+    assert "[风控] 存在未覆盖的外部事件风险:解锁\uff1b监管\uff1b宏观" in gate.warnings
+
+
+@pytest.mark.parametrize(
+    ("invalidation", "conditions", "missing"),
+    [(None, [], True), (" ", [" "], True), ("跌破支撑", [], False), (None, ["重新评估"], False)],
+)
+def test_trade_requires_invalidation_or_reentry(
+    invalidation: str | None,
+    conditions: list[str],
+    missing: bool,
+) -> None:
+    advice = _geometry_advice(invalidation=invalidation, reentry_conditions=conditions)
+    gated = apply_quality_and_risk_gates(
+        advice,
+        DataQualityReport(),
+        {},
+        _geometry_reports(),
+        _geometry_market(),
+    )
+    assert gated.decision_type == ("watchlist" if missing else "trade")
+    assert gated.confidence == (0.45 if missing else 0.8)
+    assert gated.risk_metrics["reward_risk_t1"] == 2.0
+    assert gated.risk_metrics["stop_in_atr"] == 1.0
+    assert any("缺少明确" in w for w in gated.risk_warnings) == missing
+
+
+def test_macro_veto_preserves_metrics() -> None:
+    advice = apply_quality_and_risk_gates(
+        _geometry_advice(),
+        DataQualityReport(),
+        {"level": "high"},
+        _geometry_reports(),
+        _geometry_market(),
+    )
+    assert advice.decision_type == "no_trade"
+    assert advice.risk_metrics["stop_in_atr"] == 1.0
+
+
+def test_atr_geometry_skips_missing_atr_and_uses_raw_atr_without_anchor() -> None:
+    market = _geometry_market()
+    del market["ticker_24h"]["lastPrice"]
+    gate = evaluate_risk_gate(_geometry_advice(), market, {}, _geometry_reports())
+    assert gate.metrics["stop_in_atr"] == 1.0
+    assert "chase_atr" not in gate.metrics
+    market["klines"]["1h"] = []
+    gate = evaluate_risk_gate(_geometry_advice(), market, {}, _geometry_reports())
+    assert "stop_in_atr" not in gate.metrics
+    assert gate.decision_type == "watchlist"
+
+
+def test_strategy_new_fields_have_independent_safe_defaults() -> None:
+    first = StrategyAdvice(symbol="BTCUSDT")
+    second = StrategyAdvice(symbol="BTCUSDT")
+    assert first.invalidation is None
+    assert first.counterparty_risk is None
+    first.unpaid_risks.append("事件")
+    first.risk_metrics["cost_r"] = 0.1
+    assert second.unpaid_risks == []
+    assert second.risk_metrics == {}

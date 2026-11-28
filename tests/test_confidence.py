@@ -316,3 +316,42 @@ def test_neutral_direction_uses_overall_ratio() -> None:
 
     assert "辩论证据完整性 20%,限制最终置信度" in result.confidence_reasons
     assert not any("支持方" in reason for reason in result.confidence_reasons)
+
+
+def test_devil_advocate_caps_by_opposing_verified_sources() -> None:
+    for direction, stance, oppose_side in (
+        ("long", "bullish", "bear"),
+        ("short", "bearish", "bull"),
+    ):
+        for verified, expected in ((0, 0.60), (1, 0.95), (2, 0.70)):
+            result = _calibrate(
+                advice=_advice(direction=direction),
+                analyst_reports=_analysts(stance, stance, confidence=0.9),
+                debate_grounding={
+                    "mode": "devil_advocate",
+                    "verified_ratio": 0.0,
+                    "by_side": {oppose_side: {"verified_sources": verified}},
+                },
+            )
+            assert result.confidence_cap == expected
+            assert result.calibrated_confidence <= expected
+            assert any("压力测试" in r for r in result.confidence_reasons) == (verified != 1)
+            if verified == 1:
+                assert result.calibrated_confidence > 0.7
+            assert not any("证据完整性" in r for r in result.confidence_reasons)
+
+
+def test_unpaid_risks_cap_confidence_and_ignore_whitespace() -> None:
+    result = _calibrate(advice=_advice(unpaid_risks=[" ", "解锁风险"]))
+    assert result.confidence_cap == 0.55
+    assert result.calibrated_confidence == 0.55
+    assert "存在未覆盖外部事件风险,置信度上限 55%" in result.confidence_reasons
+    blank = _calibrate(advice=_advice(unpaid_risks=[" "]))
+    assert blank.confidence_cap == 0.95
+
+
+def test_independent_groups_compatibility_alias() -> None:
+    from binance_agent.agents.confidence import _independent_groups
+    from binance_agent.agents.validation import independent_analyst_groups
+
+    assert _independent_groups is independent_analyst_groups

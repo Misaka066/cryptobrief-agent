@@ -83,3 +83,60 @@ def test_native_save_uses_selected_saved_report_and_cancel_is_noop(tmp_path, mon
     content = (tmp_path / "export.md").read_text(encoding="utf-8")
     assert "selected version" in content and "different version" not in content
     assert "runtime_events" not in content
+
+
+def test_native_save_pine_exports_valid_trade_and_rejects_non_trade(tmp_path, monkeypatch):
+    from binance_agent.agents.reports import AssetTarget, ReportResult
+    from binance_agent.agents.state import StrategyAdvice
+
+    trade_report = ReportResult(
+        kind="market",
+        title="BTCUSDT 市场研报",
+        target=AssetTarget(symbol="BTCUSDT", market="fapi"),
+        analysis_at="2026-11-28T00:00:00Z",
+        summary="趋势多头",
+        completeness="complete",
+        advice=StrategyAdvice(
+            symbol="BTCUSDT",
+            direction="long",
+            decision_type="trade",
+            entry_zone="100-102",
+            stop_loss="95",
+            targets=["110", "118"],
+            invalidation="1h 收盘跌破 95",
+            rationale="趋势多头",
+        ),
+    )
+    watch_report = ReportResult(
+        kind="market",
+        title="ETHUSDT 市场研报",
+        target=AssetTarget(symbol="ETHUSDT", market="api"),
+        analysis_at="2026-11-28T00:00:00Z",
+        summary="观望",
+        completeness="complete",
+        advice=StrategyAdvice(
+            symbol="ETHUSDT",
+            direction="neutral",
+            decision_type="no_trade",
+            rationale="观望",
+        ),
+    )
+    records = {
+        "trade-run": {"status": "completed", "report": trade_report.model_dump(mode="json")},
+        "watch-run": {"status": "completed", "report": watch_report.model_dump(mode="json")},
+    }
+    store = SimpleNamespace(get=records.get)
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(FileDialog=SimpleNamespace(SAVE=1)))
+    api = shell._WindowApi(lambda: store)
+    api.bind(SimpleNamespace(create_file_dialog=lambda *a, **k: None))
+    assert api.save_pine("trade-run") == {"cancelled": True}
+    assert not (tmp_path / "trade.pine").exists()
+
+    api.bind(SimpleNamespace(create_file_dialog=lambda *a, **k: (str(tmp_path / "trade.pine"),)))
+    assert api.save_pine("trade-run") == {"saved": True, "name": "trade.pine"}
+    pine_text = (tmp_path / "trade.pine").read_text(encoding="utf-8")
+    assert pine_text.startswith("//@version=6")
+    assert "Target 2" in pine_text
+
+    err = api.save_pine("watch-run")
+    assert "error" in err and "不包含" in err["error"]

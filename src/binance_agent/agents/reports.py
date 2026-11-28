@@ -782,7 +782,8 @@ def market_report(
         rationale = _MARKET_ALTERNATIVES.sub(_market_label(target_market, venue), rationale)
 
     reason = value.no_trade_reason
-    conditions = value.reentry_conditions
+    conditions = list(value.reentry_conditions)
+    risks = list(value.risk_warnings)
     if fallback:
         summary, conditions = synthesize_deterministic_fallback(
             record, value, market_evidence, news_evidence
@@ -793,12 +794,28 @@ def market_report(
         summary = rationale
         if _needs_market_headline(summary, market_evidence):
             summary = f"{market_evidence['headline']} {summary}".strip()
+        if value.invalidation:
+            inv_text = f"逻辑失效条件:{value.invalidation}"
+            if inv_text not in conditions and value.invalidation not in conditions:
+                conditions.append(inv_text)
         if value.decision_type in {"no_trade", "watchlist"}:
             conditions = _observation_conditions(conditions)
             if reason and not _observation_conditions([reason]):
                 reason = None
+        for item in value.unpaid_risks:
+            text = str(item).strip()
+            if text:
+                label = text if text.startswith("外部事件风险") else f"外部事件风险:{text}"
+                if label not in risks:
+                    risks.append(label)
+        if value.counterparty_risk:
+            cp = value.counterparty_risk.strip()
+            if cp:
+                cp_label = cp if cp.startswith("对手盘") else f"对手盘与拥挤风险:{cp}"
+                if cp_label not in risks:
+                    risks.append(cp_label)
 
-    published_fields = {
+    published_fields: dict[str, Any] = {
         "rationale": rationale,
         "reentry_conditions": conditions,
         "no_trade_reason": reason,
@@ -813,6 +830,9 @@ def market_report(
                 "entry_zone": None,
                 "stop_loss": None,
                 "targets": [],
+                "invalidation": None,
+                "unpaid_risks": [],
+                "counterparty_risk": None,
             }
         )
     published_advice = value.model_copy(update=published_fields)
@@ -854,7 +874,7 @@ def market_report(
         summary=_clean_user_facing_text(summary),
         recommendations=[_clean_user_facing_text(reason)] if reason else [],
         conditions=[_clean_user_facing_text(condition) for condition in conditions],
-        risks=[_clean_user_facing_text(risk) for risk in value.risk_warnings],
+        risks=[_clean_user_facing_text(risk) for risk in risks],
         basis=basis,
         sources=sources,
         gaps=gaps,

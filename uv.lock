@@ -272,7 +272,7 @@ wheels = [
 
 [[package]]
 name = "binance-agent"
-version = "0.3.0a2"
+version = "0.3.0a3"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

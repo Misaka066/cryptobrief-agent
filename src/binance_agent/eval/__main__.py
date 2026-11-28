@@ -30,7 +30,14 @@ from ..market.rest_client import BINANCE_KLINE_INTERVALS, BinanceRestClient
 from . import COMPLIANCE_NOTICE
 from .calibration import build_export_payload, format_reliability, reliability, suggest_caps
 from .stats import aggregate, format_summary
-from .tagging import UNEVALUABLE, evaluation_window_ms, normalize_klines, tag_run
+from .tagging import (
+    DEFAULT_FEE_BPS,
+    DEFAULT_SLIPPAGE_ATR,
+    UNEVALUABLE,
+    evaluation_window_ms,
+    normalize_klines,
+    tag_run,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +62,8 @@ async def tag_pending(
     client_factory: ClientFactory,
     now: datetime | None = None,
     window_hours: int | None = None,
+    fee_bps: float = DEFAULT_FEE_BPS,
+    slippage_atr: float = DEFAULT_SLIPPAGE_ATR,
 ) -> TagSummary:
     """对到期未打标的 run 回拉打标。``window_hours`` 同时是「最小成熟时长」与「回拉窗口长度」。"""
     now = now or datetime.now(timezone.utc)
@@ -78,7 +87,14 @@ async def tag_pending(
         completed = _parse_iso(run.get("completed_at"))
         if completed is None:
             summary.due += 1
-            record = tag_run(run, [], window_hours=window, kline_interval=interval)
+            record = tag_run(
+                run,
+                [],
+                window_hours=window,
+                kline_interval=interval,
+                fee_bps=fee_bps,
+                slippage_atr=slippage_atr,
+            )
             record.outcome = UNEVALUABLE
             record.reason = "缺失或无法解析 completed_at, 无法确定评估窗口"
             outcome_store.append(**record.append_kwargs())
@@ -96,7 +112,14 @@ async def tag_pending(
             and final.get("direction") in ("long", "short")
         )
         if not needs_market:
-            record = tag_run(run, [], window_hours=window, kline_interval=interval)
+            record = tag_run(
+                run,
+                [],
+                window_hours=window,
+                kline_interval=interval,
+                fee_bps=fee_bps,
+                slippage_atr=slippage_atr,
+            )
         else:
             try:
                 raw = await _fetch_window(client_factory, run, completed, window, interval)
@@ -105,7 +128,12 @@ async def tag_pending(
                 logger.warning("run %s 回拉行情失败,跳过(下次重试): %s", run_id, exc)
                 continue
             record = tag_run(
-                run, normalize_klines(raw), window_hours=window, kline_interval=interval
+                run,
+                normalize_klines(raw),
+                window_hours=window,
+                kline_interval=interval,
+                fee_bps=fee_bps,
+                slippage_atr=slippage_atr,
             )
 
         outcome_store.append(**record.append_kwargs())
@@ -137,6 +165,8 @@ async def run_cli(
     *,
     window_hours: int | None = None,
     proposal_out: Path | None = None,
+    fee_bps: float = DEFAULT_FEE_BPS,
+    slippage_atr: float = DEFAULT_SLIPPAGE_ATR,
 ) -> TagSummary:
     """构造真实 store/client 执行打标并打印统计;供 ``main`` 与手动调用。"""
     run_store = FileRunStore(resolve_data_path(".runs/runs.jsonl"))
@@ -157,6 +187,8 @@ async def run_cli(
             outcome_store=outcome_store,
             client_factory=factory,
             window_hours=window_hours,
+            fee_bps=fee_bps,
+            slippage_atr=slippage_atr,
         )
     finally:
         for client in clients.values():
@@ -209,6 +241,8 @@ def main(argv: list[str] | None = None) -> None:
         metavar="PATH",
         help="导出校准报告与人工 proposal JSON;不会自动应用配置",
     )
+    parser.add_argument("--fee-bps", type=float, default=DEFAULT_FEE_BPS)
+    parser.add_argument("--slippage-atr", type=float, default=DEFAULT_SLIPPAGE_ATR)
     args = parser.parse_args(argv)
 
     settings = load_settings()
@@ -218,6 +252,8 @@ def main(argv: list[str] | None = None) -> None:
             settings,
             window_hours=args.window_hours,
             proposal_out=args.proposal_out,
+            fee_bps=args.fee_bps,
+            slippage_atr=args.slippage_atr,
         )
     )
     print(

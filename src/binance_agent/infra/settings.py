@@ -11,7 +11,7 @@ import sys
 import warnings
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -44,6 +44,34 @@ OutcomeKlineInterval = Literal[
 ]
 _STRATEGY_PLANNER_MODES = {"off", "deterministic", "llm_shadow", "llm_enforce"}
 _CONFIDENCE_BUCKET_LABELS = {"[0.0,0.4)", "[0.4,0.6)", "[0.6,0.8)", "[0.8,1.0]"}
+
+
+ResearchPresetName = Literal["standard", "fast"]
+RESEARCH_PRESETS: dict[ResearchPresetName, dict[str, int]] = {
+    "standard": {
+        "max_tasks": 6,
+        "max_rounds": 2,
+        "max_documents": 12,
+        "max_requests": 100,
+        "deadline_s": 600,
+        "max_debate_rounds": 2,
+    },
+    "fast": {
+        "max_tasks": 3,
+        "max_rounds": 1,
+        "max_documents": 6,
+        "max_requests": 40,
+        "deadline_s": 300,
+        "max_debate_rounds": 1,
+    },
+}
+
+
+def research_preset_values(preset: str) -> dict[str, int]:
+    if preset not in RESEARCH_PRESETS:
+        raise ValueError(f"未知研究预设: {preset}")
+    # 当前 mypy 已通过成员检查收窄类型,保留显式转换以说明预设键契约。
+    return dict(RESEARCH_PRESETS[cast(ResearchPresetName, preset)])  # type: ignore[redundant-cast]
 
 
 class AppConfig(BaseModel):

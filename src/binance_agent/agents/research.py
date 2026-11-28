@@ -1805,8 +1805,20 @@ async def finalize_evidence_advice(
     def digest(value: Any) -> str:
         return hashlib.sha256(stable_json(value).encode("utf-8")).hexdigest()
 
+    def _canonical_advice_dump(item: Any) -> dict[str, Any]:
+        data: dict[str, Any] = item.model_dump(mode="json")
+        for key, empty in (
+            ("invalidation", None),
+            ("unpaid_risks", []),
+            ("counterparty_risk", None),
+            ("risk_metrics", {}),
+        ):
+            if data.get(key) == empty:
+                data.pop(key, None)
+        return data
+
     def published_hash() -> str:
-        return digest({"advice": advice.model_dump(mode="json"), "evidence": evidence})
+        return digest({"advice": _canonical_advice_dump(advice), "evidence": evidence})
 
     saved = research.get("final_verification") or {}
     if (
@@ -1824,13 +1836,20 @@ async def finalize_evidence_advice(
         }
 
     def narrative_payload() -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "rationale": advice.rationale,
             "no_trade_reason": advice.no_trade_reason,
             "risk_warnings": advice.risk_warnings,
             "reentry_conditions": advice.reentry_conditions,
             "evidence_gaps": advice.evidence_gaps,
         }
+        if advice.invalidation:
+            payload["invalidation"] = advice.invalidation
+        if advice.unpaid_risks:
+            payload["unpaid_risks"] = advice.unpaid_risks
+        if advice.counterparty_risk:
+            payload["counterparty_risk"] = advice.counterparty_risk
+        return payload
 
     def bind_claims() -> None:
         narrative = narrative_payload()
@@ -1925,6 +1944,9 @@ async def finalize_evidence_advice(
         advice.risk_warnings = ["发布说明未经证据核验,不应据此作出交易决策。"]
         advice.reentry_conditions = ["重新核验全部发布说明与证据后再评估"]
         advice.evidence_gaps = ["最终新闻解释未获证据支持"]
+        advice.invalidation = None
+        advice.unpaid_risks = []
+        advice.counterparty_risk = None
         if research.get("capture_gaps"):
             advice.evidence_gaps.append("仍有正文抓取缺口,详见取证记录")
         if not research.get("reading_complete"):

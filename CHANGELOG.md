@@ -2,6 +2,14 @@
 
 本项目的重要变更记录在此文件中。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循语义化版本约定。
 
+## [0.3.0a3] - 2026-11-28
+
+- 新增纯 NumPy 波动率特征（`atr_percentile` / `realized_vol_ewma`）与确定性 ATR 几何/摩擦/流动性风控门控：过窄止损（`stop_in_atr < 0.5`）直接否决；追高、T1 盈亏比不足、双边摩擦占比过高、独立分析师多数反向及同时缺失 `invalidation` 与 `reentry_conditions` 时确定性降级为 `watchlist`；低流动性与非补偿风险收敛置信度上限至 `0.55`。
+- 多智能体辩论在全员方向一致（仅看多或仅看空）时自动路由至单次反方质询节点 `devil_advocate` 并经 `debate_referee` 核验标量依据；市场研报融合展示逻辑失效条件（`invalidation`）、外部事件风险（`unpaid_risks`）与对手盘/拥挤风险（`counterparty_risk`），并在最终证据门控驳回时清理新增风险字段。
+- 新增只读 TradingView Pine Script v6 指标导出（`GET /runs/{run_id}/report.pine`、`#save-pine` 与桌面原生保存 `save_pine`）：仅对含合法条件性价位的真实市场研报开放画线脚本导出；非交易建议、专题与合成演示返回 HTTP `409` 且不显示导出按钮。
+- 新增设置面板两档角色模型快捷分工（`POST /config/llm/tiers`，一键配置「采集/核验」与「辩论/合成」模型）及研究预算预设（`#preset-fast` 轻量预设 `40 次 / 300 秒`、`#preset-standard` 标准预设 `100 次 / 600 秒`）。
+- 开发者离线评测（`binance_agent.eval`）新增净期望值（`friction_r` / `net_r_realized` / `net_avg_r`）、波动率分状态统计（`by_volatility_regime`）、连败窗口（`loss_streak`）与前后半段衰减诊断（`decay`），CLI 支持 `--fee-bps` 与 `--slippage-atr`。
+
 ## [0.3.0a2] - 2026-11-26
 
 - 市场研报强制保留行情快照、多周期 K 线技术指标与数据源出处，打通 `Binance Vision` 现货与显式 `OKX` 现货/永续入口（遇 Binance HTTP 451 返回明确 503 提示并支持桌面端一键切换）。

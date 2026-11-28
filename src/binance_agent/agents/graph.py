@@ -152,6 +152,12 @@ def build_graph(
             ),
         )
 
+    def _optional_model(agent: str, fallback: str) -> BaseChatModel:
+        try:
+            return model_for(agent)
+        except KeyError:
+            return model_for(fallback)
+
     graph.add_node(
         "bull_debater",
         partial(nodes.bull_debater, llm=model_for("bull_debater"), runtime_cfg=_rc("bull_debater")),
@@ -160,6 +166,15 @@ def build_graph(
         "bear_debater",
         partial(nodes.bear_debater, llm=model_for("bear_debater"), runtime_cfg=_rc("bear_debater")),
     )
+    if evidence_mode and not single_mode:
+        graph.add_node(
+            "devil_advocate",
+            partial(
+                nodes.devil_advocate,
+                llm=_optional_model("devil_advocate", "bear_debater"),
+                runtime_cfg=_rc("devil_advocate"),
+            ),
+        )
     graph.add_node("debate_controller", nodes.debate_controller)
     graph.add_node("debate_referee", nodes.debate_referee)  # 规则式,无 LLM;核验证据完整性
     graph.add_node(
@@ -262,17 +277,22 @@ def build_graph(
     elif evidence_mode:
 
         def debate_route(state: AgentState) -> list[str] | str:
-            stances = {r.stance for r in state["analyst_reports"] if r.confidence >= 0.4}
+            directional = {r.stance for r in state["analyst_reports"] if r.confidence >= 0.4} & {
+                "bullish",
+                "bearish",
+            }
             research = state.get("news_research") or {}
             if (
                 research_config is not None
                 and research_config.workflow == "multi_debate"
-                and {"bullish", "bearish"} <= stances
                 and not research.get("critical_unresolved")
                 and not research.get("gaps")
                 and not research.get("conflicts")
             ):
-                return ["bull_debater", "bear_debater"]
+                if directional == {"bullish", "bearish"}:
+                    return ["bull_debater", "bear_debater"]
+                if len(directional) == 1:
+                    return "devil_advocate"
             return "debate_referee"
 
         graph.add_node(
@@ -281,6 +301,7 @@ def build_graph(
         )
         graph.add_edge(["technical", "funding", "news_sentiment"], "analysis_complete")
         graph.add_conditional_edges("analysis_complete", debate_route)
+        graph.add_edge("devil_advocate", "debate_referee")
     else:
         graph.add_edge(["technical", "funding", "news_sentiment"], "bull_debater")
         graph.add_edge(["technical", "funding", "news_sentiment"], "bear_debater")

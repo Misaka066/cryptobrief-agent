@@ -60,3 +60,60 @@ def test_summarize_keys_and_values() -> None:
     assert summary["atr14"] is not None
     for key in ("sma20", "ema12", "macd", "boll_upper", "boll_position"):
         assert key in summary
+
+
+def test_atr_percentile_counts_ties_and_requires_ten_values() -> None:
+    assert ta.atr_percentile([101.0] * 23, [99.0] * 23, [100.0] * 23) is None
+    assert ta.atr_percentile([101.0] * 24, [99.0] * 24, [100.0] * 24) == 1.0
+    assert ta.atr_percentile([], [], []) is None
+
+
+def test_atr_percentile_uses_recent_window_and_custom_period() -> None:
+    # period=1 时 ATR 等于当根高低差;只统计最后 4 根中的 3 个较小或相等值。
+    widths = np.array([10.0] * 10 + [2.0, 4.0, 1.0, 3.0])
+    closes = np.full(len(widths), 100.0)
+    assert (
+        ta.atr_percentile(
+            closes + widths / 2,
+            closes - widths / 2,
+            closes,
+            period=1,
+            lookback=4,
+        )
+        == 0.75
+    )
+
+
+def test_realized_vol_ewma_known_returns() -> None:
+    closes = np.exp(np.arange(21) * 0.01)
+    assert ta.realized_vol_ewma(closes) == 0.01
+    assert ta.realized_vol_ewma([100.0] * 21) == 0.0
+    # span=2,alpha=2/3:方差从 0.01 递推至 0.03。
+    assert ta.realized_vol_ewma(np.exp([0.0, 0.1, -0.1]), span=2) == round(
+        float(np.sqrt(0.03)),
+        6,
+    )
+
+
+def test_realized_vol_ewma_missing_invalid_and_nonfinite() -> None:
+    for closes in (
+        [],
+        [100.0] * 20,
+        [100.0] * 20 + [0.0],
+        [100.0] * 20 + [-1.0],
+        [100.0] * 20 + [np.nan],
+        [100.0] * 20 + [np.inf],
+    ):
+        assert ta.realized_vol_ewma(closes) is None
+
+
+def test_summarize_volatility_values_and_insufficient_data() -> None:
+    summary = ta.summarize([101.0] * 40, [99.0] * 40, [100.0] * 40)
+    assert summary["atr14"] == 2.0
+    assert summary["atr_pct"] == 0.02
+    assert summary["atr_percentile"] == 1.0
+    assert summary["realized_vol"] == 0.0
+    for size in (0, 10):
+        summary = ta.summarize([101.0] * size, [99.0] * size, [100.0] * size)
+        assert all(summary[key] is None for key in ("atr_pct", "atr_percentile", "realized_vol"))
+    assert ta.summarize([1.0] * 40, [-1.0] * 40, [0.0] * 40)["atr_pct"] is None

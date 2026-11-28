@@ -76,12 +76,14 @@ from ..infra.settings import (
     ConfidenceConfig,
     NetworkConfig,
     ReasoningEffort,
+    ResearchPresetName,
     Settings,
     StrategyPlannerMode,
     effective_strategy_planner_mode,
     load_settings,
     planner_flags_for_mode,
     planner_mode_from_flags,
+    research_preset_values,
 )
 from ..infra.startup_errors import StartupError, startup_error
 from ..intel.aggregator import IntelAggregator, build_providers
@@ -208,6 +210,9 @@ def _current_overrides(settings: Settings, registry: LlmRegistry) -> dict[str, A
         "desktop": settings.desktop.model_dump(),
         "hotkey": settings.hotkey.model_dump(),
         "research": {
+            "max_tasks": settings.research.max_tasks,
+            "max_rounds": settings.research.max_rounds,
+            "max_documents": settings.research.max_documents,
             "max_requests": settings.research.max_requests,
             "deadline_s": settings.research.deadline_s,
         },
@@ -692,6 +697,7 @@ async def _prepare_session_state(
         "debate_round": 0,
         "max_debate_rounds": settings.debate.max_rounds,
         "debate_stop_reason": None,
+        "debate_mode": None,
         "research_summary": None,
         "risk_assessment": None,
         "risk_gate_result": None,
@@ -782,6 +788,13 @@ class SetAgentModelRequest(BaseModel):
     model: str
 
 
+class SetRoleTiersRequest(BaseModel):
+    light_endpoint: str
+    light_model: str
+    deep_endpoint: str
+    deep_model: str
+
+
 class SetIntelSourceRequest(BaseModel):
     source: str
     enabled: bool
@@ -813,8 +826,13 @@ class DesktopRequest(BaseModel):
 
 
 class ResearchLimitsRequest(BaseModel):
-    max_requests: int = Field(100, ge=1, le=500)
-    deadline_s: float = Field(600, gt=0, le=3600)
+    max_requests: int | None = Field(default=None, ge=1, le=500)
+    deadline_s: float | None = Field(default=None, gt=0, le=3600)
+    max_tasks: int | None = Field(default=None, ge=1, le=6)
+    max_rounds: int | None = Field(default=None, ge=1, le=2)
+    max_documents: int | None = Field(default=None, ge=1, le=12)
+    max_debate_rounds: int | None = Field(default=None, ge=0, le=4)
+    preset: ResearchPresetName | None = None
 
 
 class SetNetworkRequest(BaseModel):
@@ -1653,6 +1671,7 @@ def create_app(settings: Settings) -> FastAPI:
                     "debate_round": 0,
                     "max_debate_rounds": settings.debate.max_rounds,
                     "debate_stop_reason": None,
+                    "debate_mode": None,
                     "research_summary": None,
                     "risk_assessment": None,
                     "risk_gate_result": None,
@@ -1997,6 +2016,19 @@ def create_app(settings: Settings) -> FastAPI:
         await _commit_configuration(candidate, registry)
         return registry.config_view()
 
+    @app.post("/config/llm/tiers")
+    async def set_role_tiers(req: SetRoleTiersRequest) -> dict[str, object]:
+        candidate, registry = _draft_configuration()
+        try:
+            registry.apply_role_tiers(
+                light=(req.light_endpoint, req.light_model),
+                deep=(req.deep_endpoint, req.deep_model),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await _commit_configuration(candidate, registry)
+        return registry.config_view()
+
     @app.delete("/config/llm/endpoint/{name}")
     async def delete_llm_endpoint(name: str) -> dict[str, object]:
         candidate, registry = _draft_configuration()
@@ -2117,10 +2149,31 @@ def create_app(settings: Settings) -> FastAPI:
     @app.post("/config/research")
     async def set_research_limits(req: ResearchLimitsRequest) -> dict[str, Any]:
         candidate, registry = _draft_configuration()
-        candidate.research.max_requests = req.max_requests
-        candidate.research.deadline_s = req.deadline_s
+        if req.preset is not None:
+            vals = research_preset_values(req.preset)
+            candidate.research.max_tasks = vals["max_tasks"]
+            candidate.research.max_rounds = vals["max_rounds"]
+            candidate.research.max_documents = vals["max_documents"]
+            candidate.research.max_requests = vals["max_requests"]
+            candidate.research.deadline_s = float(vals["deadline_s"])
+            candidate.debate.max_rounds = vals["max_debate_rounds"]
+        if req.max_tasks is not None:
+            candidate.research.max_tasks = req.max_tasks
+        if req.max_rounds is not None:
+            candidate.research.max_rounds = req.max_rounds
+        if req.max_documents is not None:
+            candidate.research.max_documents = req.max_documents
+        if req.max_requests is not None:
+            candidate.research.max_requests = req.max_requests
+        if req.deadline_s is not None:
+            candidate.research.deadline_s = req.deadline_s
+        if req.max_debate_rounds is not None:
+            candidate.debate.max_rounds = req.max_debate_rounds
         await _commit_configuration(candidate, registry)
-        return candidate.research.model_dump()
+        return {
+            **candidate.research.model_dump(),
+            "max_debate_rounds": candidate.debate.max_rounds,
+        }
 
     @app.post("/config/network")
     async def set_network(req: SetNetworkRequest) -> dict[str, object]:

@@ -132,6 +132,24 @@ BEAR_STRUCTURED = (
     "最多 5 个 claims;statement 不超过 100 字,evidence 不超过 200 字。"
 )
 
+DEVIL_ADVOCATE_STRUCTURED = (
+    "你是交易台的反方质询官(Devil's Advocate)。当前所有高置信度分析师观点一致偏向单边"
+    "(输入中的 unanimous_stance),你的职责是站在其对立面(opposing_side)进行严格压力测试。\n"
+    "要求:必须基于 snapshot_data 中的具体标量路径与数值,指出当前一致看多/看空逻辑中最薄弱的环节、"
+    "市场拥挤度或逆向选择(对手盘)风险,以及最明确的逻辑失效触发条件。\n"
+    "证据完整性要求:每个 claim 必须分别给出具体标量路径与该路径的 JSON 标量值,例如 "
+    "source_path='snapshot_data.technicals.1h.rsi14', source_value=65;"
+    "独立证据只来自 snapshot_data 下 ticker_24h、funding、open_interest、"
+    "open_interest_hist_tail、long_short_ratio_tail、technicals 的具体标量行情路径。"
+    "analyst_reports 仅 stance/confidence 可核对字面值,不能算独立证据;"
+    "不得引用容器、空值或 snapshot_data/analyst_reports 之外的路径。\n"
+    "严格只输出 JSON,不要 markdown 围栏。格式:\n"
+    '{"argument":"3-5句中文反向压力测试总结",'
+    '"claims":[{"statement":"反方论点陈述","evidence":"支撑证据与具体数值",'
+    '"source_path":"具体标量路径","source_value":"JSON标量", "confidence":0.0}]}\n'
+    "最多 5 个 claims;statement 不超过 100 字,evidence 不超过 200 字。"
+)
+
 RESEARCH_MANAGER = (
     "你是研究主管。综合三位分析师与多空辩论,包括每轮结构化 claims,客观裁决:"
     "指出证据最强的方向、主要分歧点、各方证据强弱与可追溯数据来源。"
@@ -186,11 +204,17 @@ STRATEGY_SYNTH = (
     "结论要求:rationale 须简洁交代交易标的与单一市场类型、快照最新价(lastPrice)与 24 小时涨跌幅(ticker_24h.priceChangePercent,若有),"
     "综合技术面、资金面与已核验新闻说明结论或观望理由及待核实事项;no_trade/watchlist 时严禁断言未来涨跌方向。\n"
     "no_trade/watchlist 的 reentry_conditions 只写观察或重评估触发条件,禁止给出下单或入场指令。\n"
+    "反自我欺骗与风控约束:给出 trade 时必须同时填写 invalidation(具体的结构价位或事件证伪条件)"
+    "与 counterparty_risk(说明谁在对手盘以及拥挤/逆向选择风险);unpaid_risks 只能列举输入中已核验新闻或宏观日历"
+    "明确提示的外部事件风险(如解锁、升级、听证、CPI 公布等),无则输出空列表 [],严禁凭空编造。\n"
+    "禁止输出或提议修改任何系统风控字段(如 confidence_cap、veto、risk_gate_result、policy_version、bucket_caps、trade_blocked)。\n"
     "输出要求:entry_zone/stop_loss/targets 必须直接给出**具体数字价位**(基于所给 atr14/布林值计算后写死),"
     "禁止写「X倍ATR」「2倍」这类含倍数的措辞,也不要混入「现价」「回撤至」等文字;"
     "每个字段只放纯数字或纯数字区间(如 54800-54500)。\n"
     "严格只输出 JSON,不要额外文字或 markdown 围栏。格式:\n"
     '{"direction": "long|short|neutral", "decision_type": "trade|no_trade|watchlist", "entry_zone": "区间字符串或 null", '
     '"stop_loss": "价位字符串或 null", "targets": ["目标1", "目标2"], '
-    '"confidence": 0.0-1.0, "rationale": "中文综合理由", "no_trade_reason": "观望原因或空字符串", "reentry_conditions": ["重新评估条件"]}'
+    '"confidence": 0.0-1.0, "rationale": "中文综合理由", "no_trade_reason": "观望原因或空字符串", '
+    '"reentry_conditions": ["重新评估条件"], "invalidation": "逻辑失效条件或 null", '
+    '"unpaid_risks": ["已核验外部事件风险"], "counterparty_risk": "对手盘与拥挤风险说明或 null"}'
 )

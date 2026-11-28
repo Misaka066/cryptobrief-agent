@@ -98,6 +98,7 @@ def build_replay_state(record: dict[str, Any], *, max_debate_rounds: int = 2) ->
         "debate_round": 0,
         "max_debate_rounds": max_debate_rounds,
         "debate_stop_reason": None,
+        "debate_mode": None,
         "research_summary": None,
         # 重放使用已提升的 canonical snapshots,但让当前 preflight 规则重新产生报告。
         "preflight_report": None,

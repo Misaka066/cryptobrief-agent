@@ -92,7 +92,7 @@ async def test_sqlite_checkpointer_resumes_graph_after_rebuild_without_rerunning
             responses=[
                 '{"direction":"long","decision_type":"trade","entry_zone":"100",'
                 '"stop_loss":"95","targets":["115"],"confidence":0.8,'
-                '"rationale":"resumed"}'
+                '"invalidation":"跌破 95","rationale":"resumed"}'
             ],
             cancel_first=True,
         ),
@@ -123,7 +123,7 @@ async def test_sqlite_checkpointer_resumes_graph_after_rebuild_without_rerunning
             responses=[
                 '{"direction":"long","decision_type":"trade","entry_zone":"100",'
                 '"stop_loss":"95","targets":["115"],"confidence":0.8,'
-                '"rationale":"resumed after rebuild"}'
+                '"invalidation":"跌破 95","rationale":"resumed after rebuild"}'
             ],
         ),
     }

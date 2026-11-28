@@ -523,6 +523,7 @@ class RunManager:
                             final_report=None,
                             debate_round=0,
                             debate_stop_reason=None,
+                            debate_mode=None,
                             debate_grounding=None,
                             risk_assessment=None,
                             risk_gate_result=None,

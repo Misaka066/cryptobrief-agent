@@ -143,6 +143,38 @@ def atr(
     return out
 
 
+def atr_percentile(
+    high: Sequence[float] | Array,
+    low: Sequence[float] | Array,
+    close: Sequence[float] | Array,
+    *,
+    period: int = 14,
+    lookback: int = 50,
+) -> float | None:
+    """计算最新 ATR 在近期有效波幅中的分位,至少需要 10 个有效值。"""
+    arr = atr(high, low, close, period=period)
+    valid = arr[~np.isnan(arr)]
+    if len(valid) < 10:
+        return None
+    window = valid[-lookback:]
+    cur = window[-1]
+    return round(float(np.mean(window <= cur)), 4)
+
+
+def realized_vol_ewma(closes: Sequence[float] | Array, *, span: int = 20) -> float | None:
+    """以对数收益平方的指数加权均值计算单周期实现波动率。"""
+    a = _as_array(closes)
+    if len(a) < span + 1 or not bool(np.all(a > 0)):
+        return None
+    log_ret = np.diff(np.log(a))
+    alpha = 2.0 / (span + 1)
+    var = float(log_ret[0] ** 2)
+    for r in log_ret[1:]:
+        var = alpha * float(r * r) + (1.0 - alpha) * var
+    value = float(np.sqrt(max(var, 0.0)))
+    return round(value, 6) if np.isfinite(value) else None
+
+
 def latest(arr: Array) -> float | None:
     """返回末值并四舍五入到 6 位小数;空数组或末值 NaN 返回 None。"""
     if len(arr) == 0 or np.isnan(arr[-1]):
@@ -164,6 +196,7 @@ def summarize(
     macd_line, signal_line, hist = macd(closes_arr)
     upper, middle, lower = bollinger(closes_arr)
     last_close = latest(closes_arr)
+    atr14 = latest(atr(highs, lows, closes_arr, 14))
     boll_upper = latest(upper)
     boll_lower = latest(lower)
     boll_position: float | None = None
@@ -184,5 +217,12 @@ def summarize(
         "boll_middle": latest(middle),
         "boll_lower": boll_lower,
         "boll_position": boll_position,  # 0=下轨 1=上轨
-        "atr14": latest(atr(highs, lows, closes_arr, 14)),
+        "atr14": atr14,
+        "atr_pct": (
+            round(atr14 / last_close, 6)
+            if atr14 is not None and last_close is not None and last_close > 0
+            else None
+        ),
+        "atr_percentile": atr_percentile(highs, lows, closes_arr, period=14, lookback=50),
+        "realized_vol": realized_vol_ewma(closes_arr, span=20),
     }

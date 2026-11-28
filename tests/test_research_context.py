@@ -681,6 +681,9 @@ async def test_final_verifier_failure_clears_every_unsafe_field_but_keeps_verifi
         no_trade_reason=unsafe,
         risk_warnings=[unsafe],
         reentry_conditions=[unsafe],
+        invalidation=unsafe,
+        unpaid_risks=[unsafe],
+        counterparty_risk=unsafe,
         confidence=0.2,
     )
 
@@ -700,6 +703,9 @@ async def test_final_verifier_failure_clears_every_unsafe_field_but_keeps_verifi
         *advice.risk_warnings,
         *advice.reentry_conditions,
         *advice.evidence_gaps,
+        advice.invalidation or "",
+        *advice.unpaid_risks,
+        advice.counterparty_risk or "",
     ]
     assert all(unsafe not in value for value in published)
     assert "Bitcoin ETF approved." in advice.rationale

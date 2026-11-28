@@ -564,6 +564,50 @@ async def bear_debater(
     }
 
 
+async def devil_advocate(
+    state: AgentState, llm: BaseChatModel, runtime_cfg: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """分析师一致偏向单边时执行单次结构化反方质询,不开启多轮循环。"""
+    directional = {r.stance for r in state.get("analyst_reports", []) if r.confidence >= 0.4} & {
+        "bullish",
+        "bearish",
+    }
+    unanimous_stance = "bearish" if directional == {"bearish"} else "bullish"
+    side: Literal["bull", "bear"] = "bull" if unanimous_stance == "bearish" else "bear"
+    payload = {
+        **_debate_payload(state),
+        "opposing_side": side,
+        "unanimous_stance": unanimous_stance,
+    }
+    fallbacks, kwargs = _runtime_kwargs(runtime_cfg, state)
+    result = await AgentRuntime(llm, fallbacks=fallbacks, **kwargs).invoke_structured(
+        "devil_advocate",
+        prompts.DEVIL_ADVOCATE_STRUCTURED,
+        narrative_envelope(payload),
+        output_validator=debate_output,
+        fallback_data={
+            "argument": "LLM 调用失败,反方压力测试降级为空论据",
+            "claims": [],
+        },
+    )
+    argument = str(result.data.get("argument") or result.text or "")
+    claims = _parse_claims(result.data.get("claims"))
+    return {
+        "debate_turns": [
+            DebateTurn(
+                side=side,
+                round=0,
+                argument=argument,
+                structured_claims=claims,
+                snapshot_ref_at=_parse_snapshot_time(state["market_snapshot"].get("fetched_at")),
+            )
+        ],
+        "debate_mode": "devil_advocate",
+        "runtime_events": [_runtime_event("devil_advocate", result)],
+        "context_compactions": result.context_updates,
+    }
+
+
 def debate_controller(state: AgentState) -> dict[str, Any]:
     """推进轮次并判定收敛:达上限,或一轮反驳后上一轮没有引入任何新的已核验数据点。"""
     rounds_done = state["debate_round"] + 1
@@ -598,6 +642,7 @@ def debate_referee(state: AgentState) -> dict[str, Any]:
     """
     turns = state["debate_turns"]
     grounding = ground_debate(turns, _referee_namespace(state))
+    grounding["mode"] = state.get("debate_mode") or ("two_sided" if turns else "skipped")
     grounding["snapshot_version"] = _snapshot_version(
         state["market_snapshot"], state["intel_snapshot"]
     )
@@ -969,6 +1014,14 @@ def _parse_advice(text: str, symbol: str, risk_assessment: dict[str, Any] | None
                 confidence = max(0.0, min(1.0, float(data.get("confidence", 0.5))))
             except (ValueError, TypeError):
                 confidence = 0.5
+            unpaid_raw = data.get("unpaid_risks") or []
+            unpaid_risks = (
+                [str(item).strip()[:200] for item in unpaid_raw if str(item).strip()][:5]
+                if isinstance(unpaid_raw, list)
+                else []
+            )
+            invalidation = _opt_str(data.get("invalidation"))
+            counterparty_risk = _opt_str(data.get("counterparty_risk"))
             return StrategyAdvice(
                 symbol=symbol,
                 direction=cast(Literal["long", "short", "neutral"], direction),
@@ -981,6 +1034,9 @@ def _parse_advice(text: str, symbol: str, risk_assessment: dict[str, Any] | None
                 risk_warnings=risk_warnings,
                 no_trade_reason=_opt_str(data.get("no_trade_reason")),
                 reentry_conditions=[str(c) for c in (data.get("reentry_conditions") or [])][:5],
+                invalidation=invalidation.strip()[:300] if invalidation else None,
+                unpaid_risks=unpaid_risks,
+                counterparty_risk=counterparty_risk.strip()[:300] if counterparty_risk else None,
             )
     return StrategyAdvice(
         symbol=symbol,
@@ -1017,7 +1073,16 @@ async def strategy_synth(
         highs, lows, closes = _kline_arrays(rows)
         s = ta.summarize(highs, lows, closes)
         key_levels = {
-            k: s.get(k) for k in ("close", "atr14", "boll_upper", "boll_middle", "boll_lower")
+            k: s.get(k)
+            for k in (
+                "close",
+                "atr14",
+                "atr_pct",
+                "atr_percentile",
+                "boll_upper",
+                "boll_middle",
+                "boll_lower",
+            )
         }
     payload = {
         "symbol": state["symbol"],
@@ -1030,6 +1095,8 @@ async def strategy_synth(
         "key_levels": key_levels,
         "analyst_reports": [r.model_dump(mode="json") for r in state["analyst_reports"]],
         **_grounded_debate_context(state),
+        "debate_mode": (state.get("debate_grounding") or {}).get("mode")
+        or state.get("debate_mode"),
         "research_summary": state.get("research_summary"),
         "news_evidence": news_evidence_view(state.get("news_research", {})),
         "risk_assessment": state.get("risk_assessment"),

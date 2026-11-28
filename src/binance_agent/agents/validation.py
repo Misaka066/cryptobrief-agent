@@ -22,6 +22,13 @@ _CORE_INTERVALS = ("1h", "4h")
 _MIN_KLINES = 30
 # 策略价位相对当前价(lastPrice)允许的偏差范围;超出则视为与行情不一致。
 PLAUSIBLE_PRICE_RANGE = 0.20
+MIN_STOP_ATR = 0.5
+MAX_ENTRY_CHASE_ATR = 1.5
+MIN_T1_REWARD_RISK = 1.0
+DEFAULT_FEE_BPS = 10.0
+DEFAULT_SLIPPAGE_ATR = 0.10
+MAX_FRICTION_R = 0.35
+MIN_LIQUID_QUOTE_VOLUME = 5_000_000.0
 
 
 class DataQualityReport(BaseModel):
@@ -44,6 +51,27 @@ class RiskGateResult(BaseModel):
     decision_type: str | None = None
     reason: str | None = None
     reentry_conditions: list[str] = Field(default_factory=list)
+    metrics: dict[str, float | None] = Field(default_factory=dict)
+
+
+def independent_analyst_groups(reports: list[AnalystReport]) -> list[list[AnalystReport]]:
+    """data_sources 有交集的分析师合并为一组;未声明来源的报告(历史记录)视为独立。
+
+    已有组两两不相交,新报告只需与每组比较,即可得到传递闭包。
+    """
+    groups: list[tuple[set[str], list[AnalystReport]]] = []
+    for report in reports:
+        sources = set(report.data_sources)
+        merged_sources, merged_reports = set(sources), []
+        remaining: list[tuple[set[str], list[AnalystReport]]] = []
+        for group_sources, members in groups:
+            if sources & group_sources:
+                merged_sources |= group_sources
+                merged_reports.extend(members)
+            else:
+                remaining.append((group_sources, members))
+        groups = [*remaining, (merged_sources, [*merged_reports, report])]
+    return [members for _, members in groups]
 
 
 def _as_float(value: Any) -> float | None:
@@ -131,20 +159,24 @@ entry_price = _entry_price
 target_prices = _target_prices
 
 
-def _has_key_levels(market_snapshot: dict[str, Any]) -> bool:
+def _key_level_stats(market_snapshot: dict[str, Any]) -> tuple[float | None, float | None]:
+    """提取 1h ATR 与收盘价,供关键价位校验及价格尺度对齐。"""
     rows = (market_snapshot.get("klines") or {}).get("1h") or []
     if len(rows) < _MIN_KLINES:
-        return False
+        return None, None
     try:
         highs = [float(r["high"]) for r in rows]
         lows = [float(r["low"]) for r in rows]
         closes = [float(r["close"]) for r in rows]
     except (KeyError, TypeError, ValueError):
-        return False
+        return None, None
     summary = ta.summarize(highs, lows, closes)
-    return (
-        _as_float(summary.get("atr14")) is not None and _as_float(summary.get("close")) is not None
-    )
+    return _as_float(summary.get("atr14")), _as_float(summary.get("close"))
+
+
+def _has_key_levels(market_snapshot: dict[str, Any]) -> bool:
+    atr14, close = _key_level_stats(market_snapshot)
+    return atr14 is not None and close is not None
 
 
 def build_data_quality_report(
@@ -342,6 +374,17 @@ def evaluate_risk_gate(
     if advice.direction == "neutral" or advice.decision_type == "no_trade":
         return result
 
+    ticker = market_snapshot.get("ticker_24h") or {}
+    anchor = _as_float(ticker.get("lastPrice"))
+    atr14, kline_close = _key_level_stats(market_snapshot)
+    if atr14 is not None and atr14 > 0:
+        if anchor is not None and kline_close is not None and kline_close > 0:
+            effective_atr = (atr14 / kline_close) * anchor
+        else:
+            effective_atr = atr14
+    else:
+        effective_atr = None
+
     entry = _entry_price(advice)
     stops = _extract_prices(advice.stop_loss)
     stop = stops[0] if stops else None
@@ -406,12 +449,73 @@ def evaluate_risk_gate(
             result.decision_type = "watchlist"
             result.reentry_conditions.append("等待风险收益比提升至 1.5 以上")
 
+        t1 = min(targets) if advice.direction == "long" else max(targets)
+        reward_risk_t1 = abs(t1 - entry) / risk_distance
+        reward_risk_avg = sum(abs(t - entry) for t in targets) / len(targets) / risk_distance
+        result.metrics["reward_risk_t1"] = round(reward_risk_t1, 4)
+        result.metrics["reward_risk_avg"] = round(reward_risk_avg, 4)
+        if reward_risk_t1 < MIN_T1_REWARD_RISK:
+            result.warnings.append(
+                f"[风控] 第一目标风险收益比 {reward_risk_t1:.2f} < {MIN_T1_REWARD_RISK:.1f}"
+            )
+            result.confidence_cap = _cap(result.confidence_cap, 0.45)
+            result.decision_type = "watchlist"
+            result.reentry_conditions.append("调整第一目标或入场价使第一目标风险收益比至少达到 1.0")
+
         # 价位一致性:LLM 给价是否明显偏离当前行情(凭空编造)。软封顶,不硬否决。
         for issue in _price_consistency_issues(advice, market_snapshot):
             result.warnings.append(issue)
             result.confidence_cap = _cap(result.confidence_cap, 0.35)
             result.decision_type = result.decision_type or "watchlist"
             result.reentry_conditions.append("等待策略价位与当前行情一致后重新评估")
+
+        if effective_atr is not None and effective_atr > 0:
+            stop_in_atr = risk_distance / effective_atr
+            result.metrics["stop_in_atr"] = round(stop_in_atr, 4)
+            if stop_in_atr < MIN_STOP_ATR:
+                return RiskGateResult(
+                    veto=True,
+                    warnings=[
+                        *result.warnings,
+                        f"[风控] 止损距离仅 {stop_in_atr:.2f} ATR (< {MIN_STOP_ATR:.1f} ATR),位于正常波动噪音内",
+                    ],
+                    reason="止损距离过窄",
+                    reentry_conditions=[
+                        *result.reentry_conditions,
+                        "放宽止损至至少 0.5 倍 ATR 之外并重新评估风险收益比",
+                    ],
+                    metrics=result.metrics,
+                )
+            if anchor is not None:
+                sign = 1.0 if advice.direction == "long" else -1.0
+                chase_atr = sign * (entry - anchor) / effective_atr
+                result.metrics["chase_atr"] = round(chase_atr, 4)
+                if chase_atr > MAX_ENTRY_CHASE_ATR:
+                    result.warnings.append(
+                        f"[风控] 入场价顺势偏离现价 +{chase_atr:.2f} ATR (>{MAX_ENTRY_CHASE_ATR:.1f} ATR),存在追高风险"
+                    )
+                    result.confidence_cap = _cap(result.confidence_cap, 0.45)
+                    result.decision_type = result.decision_type or "watchlist"
+                    result.reentry_conditions.append(
+                        "等待价格回落至距现价 1.5 倍 ATR 以内再重新评估"
+                    )
+            friction = entry * (DEFAULT_FEE_BPS / 10_000.0) + DEFAULT_SLIPPAGE_ATR * effective_atr
+            cost_r = friction / risk_distance
+            result.metrics["cost_r"] = round(cost_r, 4)
+            if cost_r > MAX_FRICTION_R:
+                result.warnings.append(
+                    f"[风控] 估算交易摩擦(手续费与滑点)占单笔风险 {cost_r:.2f}R (>{MAX_FRICTION_R:.2f}R)"
+                )
+                result.confidence_cap = _cap(result.confidence_cap, 0.45)
+                result.decision_type = result.decision_type or "watchlist"
+                result.reentry_conditions.append("等待波动结构提供更充裕的盈亏空间以覆盖交易摩擦")
+
+    qvol = _as_float(ticker.get("quoteVolume"))
+    if qvol is not None:
+        result.metrics["quote_volume_24h"] = qvol
+        if 0 <= qvol < MIN_LIQUID_QUOTE_VOLUME:
+            result.warnings.append("[风控] 24 小时成交额偏低,流动性不足易产生插针与滑点")
+            result.confidence_cap = _cap(result.confidence_cap, 0.55)
 
     if not _has_key_levels(market_snapshot):
         result.warnings.append("[风控] ATR/关键价位缺失,策略价位可信度降低")
@@ -425,6 +529,7 @@ def evaluate_risk_gate(
             veto=True,
             warnings=["[风控] 高重要性宏观事件窗口内不允许开新单"],
             reason="宏观事件风险过高",
+            metrics=result.metrics,
             reentry_conditions=["等待宏观事件落地且波动收敛后重新评估"],
         )
 
@@ -445,6 +550,33 @@ def evaluate_risk_gate(
         if advice.confidence >= 0.7:
             result.decision_type = result.decision_type or "watchlist"
             result.reentry_conditions.append("等待分析师共识增强或置信度修复")
+
+    groups = independent_analyst_groups(analyst_reports)
+    group_stances = [{r.stance for r in g} for g in groups]
+    bull_groups = sum(1 for s in group_stances if "bullish" in s and "bearish" not in s)
+    bear_groups = sum(1 for s in group_stances if "bearish" in s and "bullish" not in s)
+    if (advice.direction == "long" and bear_groups > bull_groups) or (
+        advice.direction == "short" and bull_groups > bear_groups
+    ):
+        result.warnings.append("[风控] 建议方向与多数独立分析师观点相反")
+        result.confidence_cap = _cap(result.confidence_cap, 0.45)
+        result.decision_type = result.decision_type or "watchlist"
+        result.reentry_conditions.append("等待独立分析师观点与策略方向重新形成一致")
+
+    unpaid = [str(r).strip() for r in advice.unpaid_risks if str(r).strip()]
+    if unpaid:
+        result.warnings.append("[风控] 存在未覆盖的外部事件风险:" + "\uff1b".join(unpaid[:3]))
+        result.confidence_cap = _cap(result.confidence_cap, 0.55)
+
+    if (
+        advice.decision_type == "trade"
+        and not (advice.invalidation or "").strip()
+        and not [str(c).strip() for c in advice.reentry_conditions if str(c).strip()]
+    ):
+        result.warnings.append("[风控] 缺少明确的逻辑失效条件或重评估条件")
+        result.confidence_cap = _cap(result.confidence_cap, 0.45)
+        result.decision_type = result.decision_type or "watchlist"
+        result.reentry_conditions.append("补充清晰的逻辑失效或重评估条件后重新评估")
 
     return result
 
@@ -496,6 +628,7 @@ def apply_quality_and_risk_gates(
         if pre_computed_risk_gate is not None
         else evaluate_risk_gate(advice, market_snapshot or {}, risk_assessment, analyst_reports)
     )
+    advice.risk_metrics = dict(gate.metrics)
     warnings.extend(gate.warnings)
     if gate.veto:
         return _to_no_trade(

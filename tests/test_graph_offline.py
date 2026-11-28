@@ -306,7 +306,7 @@ async def test_full_graph_strategy_repair_caps_final_confidence() -> None:
             "not json",
             '{"direction":"long","decision_type":"trade","entry_zone":"100",'
             '"stop_loss":"95","targets":["115"],"confidence":0.95,'
-            '"rationale":"一致看多"}',
+            '"invalidation":"1h 收盘跌破 95","rationale":"一致看多"}',
         ]
     )
     app = build_graph(lambda agent: fakes[agent])
@@ -341,7 +341,7 @@ async def test_strategy_synth_evaluates_risk_gate_once(monkeypatch: Any) -> None
     fakes["strategy_synth"] = FakeListChatModel(
         responses=[
             '{"direction":"long","decision_type":"trade","entry_zone":"100-102",'
-            '"stop_loss":"95","targets":["110","120"],"confidence":0.7,"rationale":"看多"}'
+            '"stop_loss":"95","targets":["110","120"],"confidence":0.7,"invalidation":"1h 跌破 95","rationale":"看多"}'
         ]
     )
     app = build_graph(lambda agent: fakes[agent])

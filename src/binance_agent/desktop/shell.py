@@ -82,6 +82,38 @@ class _WindowApi:
             logger.exception("保存研报失败")
             return {"error": "保存失败,请检查目标文件夹权限后重试"}
 
+    def save_pine(self, run_id: str) -> dict[str, Any]:
+        """仅导出已保存市场研报中的条件性交易价位 Pine v6 指标,不触发模型。"""
+        if (
+            self._window is None
+            or self._store is None
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", run_id)
+        ):
+            return {"error": "无法读取这份研报"}
+        from webview import FileDialog
+
+        from ..agents.pine import report_pine_script
+        from ..app.reports import saved_report
+        from ..infra.file_io import atomic_write
+
+        try:
+            content = report_pine_script(saved_report(self._store(), run_id))
+            choice = self._window.create_file_dialog(
+                FileDialog.SAVE,
+                save_filename=f"指标-{run_id[:8]}.pine",
+                file_types=("Pine Script (*.pine)",),
+            )
+            if not choice:
+                return {"cancelled": True}
+            path = Path(choice if isinstance(choice, str) else choice[0])
+            atomic_write(path, content.encode("utf-8"))
+            return {"saved": True, "name": path.name}
+        except ValueError as exc:
+            return {"error": str(exc)}
+        except Exception:
+            logger.exception("导出 Pine 脚本失败")
+            return {"error": "保存失败,请检查目标文件夹权限后重试"}
+
 
 def _make_trigger(window: Any) -> Callable[[str], None]:
     """热键回调:把交易对注入悬浮窗并前置窗口。"""

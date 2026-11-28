@@ -1,6 +1,6 @@
 [project]
 name = "binance-agent"
-version = "0.3.0a2"
+version = "0.3.0a3"
 description = "本地多智能体金融策略分析桌面助手(仅分析,不下单)"
 readme = "README.md"
 requires-python = ">=3.10,<3.13"

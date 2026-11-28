@@ -570,3 +570,53 @@ def test_proxy_log_label_masks_host() -> None:
     assert local == "http://127.*.*.1:7897"
     assert "proxy.internal.example" not in domain
     assert "127.0.0.1" not in local
+
+
+def test_apply_role_tiers() -> None:
+    reg = _registry()
+    old_model = reg.for_agent("technical")
+    reg.set_agent_model("strategy_planner", "b", "planner")
+    reg.apply_role_tiers(light=("a", " ma "), deep=("b", " deep "))
+    assert reg.for_agent("technical") is not old_model
+    agents = {a["agent"]: (a["endpoint"], a["model"]) for a in reg.config_view()["agents"]}
+    assert all(agents[a] == ("a", "ma") for a in reg_mod.LIGHT_AGENTS)
+    assert all(agents[a] == ("b", "deep") for a in reg_mod.DEEP_AGENTS)
+    assert agents["strategy_planner"] == ("b", "planner")
+    assert reg.config_view()["role_tiers"] == {
+        "light": {"endpoint": "a", "model": "ma"},
+        "deep": {"endpoint": "b", "model": "deep"},
+        "light_agents": list(reg_mod.LIGHT_AGENTS),
+        "deep_agents": list(reg_mod.DEEP_AGENTS),
+    }
+
+
+def test_role_tiers_resolved_defaults_and_divergence() -> None:
+    reg = _registry()
+    tiers = reg.config_view()["role_tiers"]
+    assert tiers["light"] == tiers["deep"] == {"endpoint": "a", "model": "ma"}
+    reg.set_agent_model("technical", "b", "mb")
+    assert reg.config_view()["role_tiers"]["light"] is None
+    reg.set_agent_model("strategy_synth", "a", "different")
+    assert reg.config_view()["role_tiers"]["deep"] is None
+    empty = LlmRegistry(LlmConfig(endpoints=[]))
+    assert empty.config_view()["role_tiers"]["light"] is None
+    assert empty.config_view()["role_tiers"]["deep"] is None
+
+
+@pytest.mark.parametrize(
+    "light,deep,error",
+    [
+        (("missing", "m"), ("b", "m"), "未知端点: missing"),
+        (("a", "m"), ("missing", "m"), "未知端点: missing"),
+        (("a", "  "), ("b", "m"), "模型名称不能为空"),
+        (("a", "m"), ("b", ""), "模型名称不能为空"),
+    ],
+)
+def test_apply_role_tiers_invalid_is_atomic(light, deep, error) -> None:
+    reg = _registry()
+    before = reg.config_view()
+    cached = reg.for_agent("technical")
+    with pytest.raises(ValueError, match=error):
+        reg.apply_role_tiers(light=light, deep=deep)
+    assert reg.config_view() == before
+    assert reg.for_agent("technical") is cached

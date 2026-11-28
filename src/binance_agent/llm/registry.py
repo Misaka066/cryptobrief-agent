@@ -34,8 +34,26 @@ AGENT_NAMES: tuple[str, ...] = (
     "news_sentiment",
     "bull_debater",
     "bear_debater",
+    "devil_advocate",
     "research_manager",
     "strategy_planner",
+    "strategy_synth",
+)
+
+
+LIGHT_AGENTS: tuple[str, ...] = (
+    "technical",
+    "funding",
+    "news_sentiment",
+    "news_researcher",
+    "evidence_verifier",
+)
+DEEP_AGENTS: tuple[str, ...] = (
+    "research_supervisor",
+    "bull_debater",
+    "bear_debater",
+    "devil_advocate",
+    "research_manager",
     "strategy_synth",
 )
 
@@ -298,6 +316,19 @@ class LlmRegistry:
         self._config.agent_models[agent] = (endpoint, model)
         self._cache.clear()
 
+    def apply_role_tiers(self, *, light: tuple[str, str], deep: tuple[str, str]) -> None:
+        """统一设置轻量与深度角色;全部校验通过后更新映射并清缓存。"""
+        for ep, _ in (light, deep):
+            if ep not in self._endpoints:
+                raise ValueError(f"未知端点: {ep}")
+        if not light[1].strip() or not deep[1].strip():
+            raise ValueError("模型名称不能为空")
+        for agent in LIGHT_AGENTS:
+            self._config.agent_models[agent] = (light[0], light[1].strip())
+        for agent in DEEP_AGENTS:
+            self._config.agent_models[agent] = (deep[0], deep[1].strip())
+        self._cache.clear()
+
     def upsert_endpoint(
         self,
         name: str,
@@ -390,4 +421,25 @@ class LlmRegistry:
             except RuntimeError:
                 continue
             agents.append({"agent": agent, "endpoint": endpoint_name, "model": model})
-        return {"active": self._active, "endpoints": endpoints, "agents": agents}
+
+        def _tier_pair(agents: tuple[str, ...]) -> dict[str, str] | None:
+            try:
+                pairs = {self._resolve(agent) for agent in agents}
+            except RuntimeError:
+                return None
+            if len(pairs) != 1:
+                return None
+            ep, model = pairs.pop()
+            return {"endpoint": ep, "model": model}
+
+        return {
+            "active": self._active,
+            "endpoints": endpoints,
+            "agents": agents,
+            "role_tiers": {
+                "light": _tier_pair(LIGHT_AGENTS),
+                "deep": _tier_pair(DEEP_AGENTS),
+                "light_agents": list(LIGHT_AGENTS),
+                "deep_agents": list(DEEP_AGENTS),
+            },
+        }

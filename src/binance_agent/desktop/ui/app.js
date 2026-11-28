@@ -230,14 +230,19 @@ async function refreshSession(generation = state.selection) {
 }
 async function loadSelectedReport() {
   const run = currentRun(); const id = state.selected; const generation = ++state.resultVersion;
-  if (!id || run?.status !== "completed") { state.report = null; visible("export-actions", false); $("report-content").replaceChildren(node("p", { class: "muted" }, run?.status === "running" ? "正在收集资料与核验依据，完成后结论将显示在这里。" : "这轮还没有已完成的研报。")); return; }
+  if (!id || run?.status !== "completed") { state.report = null; visible("export-actions", false); visible("save-pine", false); $("report-content").replaceChildren(node("p", { class: "muted" }, run?.status === "running" ? "正在收集资料与核验依据，完成后结论将显示在这里。" : "这轮还没有已完成的研报。")); return; }
   try {
     const result = await api(`/runs/${encodeURIComponent(id)}/report`);
     if (generation !== state.resultVersion || id !== state.selected) return;
     state.report = result.report; renderReport(result.report, id); visible("export-actions", true);
   } catch (e) { if (generation === state.resultVersion) { $("report-content").replaceChildren(node("p", { class: "error" }, e.message)); } }
 }
+function canExportPine(report) {
+  const a = report?.advice;
+  return Boolean(report && !report.synthetic && report.kind === "market" && a?.decision_type === "trade" && (a.direction === "long" || a.direction === "short") && a.entry_zone && a.stop_loss && Array.isArray(a.targets) && a.targets.length > 0);
+}
 function renderReport(report, runId = null) {
+  visible("save-pine", canExportPine(report));
   const article = $("report-content"); const completeness = ({ complete: "完整", partial: "部分完成", insufficient_evidence: "证据不足" })[report.completeness];
   const children = [node("div", { class: "report-meta" }, node("span", { class: "badge" }, completeness), node("span", {}, `分析时点 · ${timeText(report.analysis_at)}`))];
   if (report.basis?.length) children[0].append(node("button", {class:"text-button", onClick:()=>$("report-basis")?.scrollIntoView({block:"start"})}, `查看依据 · ${report.basis.length} 条`));
@@ -301,6 +306,13 @@ async function exportReport(copy) {
     else { const markdown = await api(`/runs/${encodeURIComponent(id)}/report.md`); const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" })); const a = node("a", { href: url, download: `研报-${id.slice(0, 8)}.md` }); a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); $("export-status").textContent = "已下载当前版本"; }
   } catch (e) { $("export-status").textContent = e.message; }
 }
+async function exportPine() {
+  const id = state.selected; if (!id || !canExportPine(state.report)) return;
+  try {
+    if (window.pywebview?.api?.save_pine) { const result = await window.pywebview.api.save_pine(id); if (result.error) throw new Error(result.error); $("export-status").textContent = result.cancelled ? "已取消保存" : `已保存 ${result.name}`; }
+    else { const script = await api(`/runs/${encodeURIComponent(id)}/report.pine`); const url = URL.createObjectURL(new Blob([script], { type: "text/plain;charset=utf-8" })); const a = node("a", { href: url, download: `指标-${id.slice(0, 8)}.pine` }); a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); $("export-status").textContent = "已下载 Pine 脚本"; }
+  } catch (e) { $("export-status").textContent = e.message; }
+}
 async function openLegacyReport(id) {
   state.source?.close(); const selection = ++state.selection; const resultVersion = ++state.resultVersion;
   const result = await api(`/runs/${encodeURIComponent(id)}/report`);
@@ -359,8 +371,23 @@ async function fetchModels() {
   $("fetch-models").disabled = true; settingsMessage("正在读取服务提供的模型列表…");
   try { const result = await api("/config/llm/models", { base_url: body.base_url, api_key: body.api_key, endpoint: $("model-service").value === "__new__" ? null : body.name }); const models = result.models || []; $("model-options").replaceChildren(...models.map(m => node("option", { value: typeof m === "string" ? m : m.id }))); if (!$("endpoint-model").value && models.length) $("endpoint-model").value = typeof models[0] === "string" ? models[0] : models[0].id; settingsMessage(models.length ? `连接成功，读到 ${models.length} 个模型。选择模型后保存。` : "服务未返回模型列表，可以手动输入模型名称。"); } catch (e) { settingsMessage(e.message); } finally { $("fetch-models").disabled = false; }
 }
-const roleNames = { research_supervisor: "研究主管", news_researcher: "资料研究", evidence_verifier: "证据核验", technical: "技术分析", funding: "资金分析", news_sentiment: "资讯分析", bull_debater: "多方分析", bear_debater: "空方分析", research_manager: "研究汇总", strategy_synth: "策略合成" };
+const roleNames = { research_supervisor: "研究主管", news_researcher: "资料研究", evidence_verifier: "证据核验", technical: "技术分析", funding: "资金分析", news_sentiment: "资讯分析", bull_debater: "多方分析", bear_debater: "空方分析", devil_advocate: "反方质询", research_manager: "研究汇总", strategy_synth: "策略合成" };
+function renderRoleTiers() {
+  const cfg = state.config?.llm || {}; const endpoints = cfg.endpoints || []; const active = endpoints.find(e => e.name === cfg.active) || endpoints[0];
+  const tiers = cfg.role_tiers || {};
+  const lightInit = tiers.light || (active ? { endpoint: active.name, model: active.model } : { endpoint: "", model: "" });
+  const deepInit = tiers.deep || (active ? { endpoint: active.name, model: active.model } : { endpoint: "", model: "" });
+  const makeRow = (label, init) => {
+    const service = node("select", { "aria-label": `${label}服务` }, endpoints.map(e => node("option", { value: e.name }, e.name))); service.value = init.endpoint;
+    const model = node("input", { value: init.model || "", "aria-label": `${label}模型` });
+    return { row: node("div", { class: "role-row" }, node("span", {}, label), service, model), service, model };
+  };
+  const lightRow = makeRow("采集/核验", lightInit); const deepRow = makeRow("辩论/合成", deepInit);
+  const applyBtn = node("button", { type: "button", onClick: async () => { try { await api("/config/llm/tiers", { light_endpoint: lightRow.service.value, light_model: lightRow.model.value.trim(), deep_endpoint: deepRow.service.value, deep_model: deepRow.model.value.trim() }); await loadConfig(); settingsMessage("两档角色分工已应用。"); } catch (e) { settingsMessage(e.message); } } }, "应用两档分工");
+  $("role-tiers").replaceChildren(lightRow.row, deepRow.row, node("div", { class: "actions" }, applyBtn));
+}
 function renderRoles() {
+  renderRoleTiers();
   $("role-models").replaceChildren(...state.config.llm.agents.filter(a => roleNames[a.agent]).map(a => {
     const service = node("select", { "aria-label": `${roleNames[a.agent]}服务` }, state.config.llm.endpoints.map(e => node("option", { value: e.name }, e.name))); service.value = a.endpoint;
     const model = node("input", { value: a.model, "aria-label": `${roleNames[a.agent]}模型` });
@@ -431,7 +458,9 @@ $("turn-select").addEventListener("change", () => { state.selected = $("turn-sel
 $("return-live").addEventListener("click", () => { state.followLive = true; refreshSession(); });
 $("update-report").addEventListener("click", () => continueTurn("update")); $("followup-form").addEventListener("submit", sendFollowup);
 $("stop-run").addEventListener("click", () => controlRun("stop")); $("resume-run").addEventListener("click", () => controlRun("resume"));
-$("copy-report").addEventListener("click", () => exportReport(true)); $("save-report").addEventListener("click", () => exportReport(false));
+$("copy-report").addEventListener("click", () => exportReport(true)); $("save-report").addEventListener("click", () => exportReport(false)); $("save-pine").addEventListener("click", () => exportPine());
+$("preset-fast").addEventListener("click", async () => { try { await api("/config/research", { preset: "fast" }); await loadConfig(); settingsMessage("已切换为轻量研究预设，后续新轮次生效。"); } catch (e) { settingsMessage(e.message); } });
+$("preset-standard").addEventListener("click", async () => { try { await api("/config/research", { preset: "standard" }); await loadConfig(); settingsMessage("已切换为标准研究预设，后续新轮次生效。"); } catch (e) { settingsMessage(e.message); } });
 $("close-evidence").addEventListener("click", () => $("evidence-dialog").close());
 $("edit-service-address").addEventListener("click", () => visible("custom-service", true));
 $("model-service").addEventListener("change", populateEndpoint); $("model-form").addEventListener("submit", saveModel); $("fetch-models").addEventListener("click", fetchModels);

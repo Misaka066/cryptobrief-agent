@@ -56,6 +56,9 @@ class FileOutcomeStore:
         kline_interval: str | None = None,
         window_hours: int | None = None,
         reason: str = "",
+        friction_r: float | None = None,
+        net_r_realized: float | None = None,
+        volatility_regime: str | None = None,
     ) -> dict[str, Any]:
         """追加一条 outcome,返回脱敏后的记录(与落盘内容一致)。"""
         record = {
@@ -73,6 +76,9 @@ class FileOutcomeStore:
             "targets": targets or [],
             "outcome": outcome,
             "r_realized": r_realized,
+            "friction_r": friction_r,
+            "net_r_realized": net_r_realized,
+            "volatility_regime": volatility_regime,
             "entered_at": entered_at,
             "evaluation_started_at": evaluation_started_at,
             "evaluation_ended_at": evaluation_ended_at,

@@ -105,3 +105,43 @@ finish({shown,selected:state.selected,session:state.session.session_id,report:st
         "session": "current",
         "report": "current report",
     }
+
+
+def test_save_pine_visibility_and_role_tiers_submit():
+    result = run_ui(r"""
+renderReport({kind:'market',synthetic:false,completeness:'complete',advice:{decision_type:'trade',direction:'long',entry_zone:'100',stop_loss:'95',targets:['110']}});
+const tradeVisible = !$('save-pine').hidden;
+renderReport({kind:'market',synthetic:true,completeness:'insufficient_evidence',advice:{decision_type:'trade',direction:'long',entry_zone:'100',stop_loss:'95',targets:['110']}});
+const synthVisible = !$('save-pine').hidden;
+renderReport({kind:'market',synthetic:false,completeness:'complete',advice:{decision_type:'watchlist',direction:'neutral'}});
+const watchVisible = !$('save-pine').hidden;
+renderReport({kind:'topic',synthetic:false,completeness:'complete',advice:null});
+const topicVisible = !$('save-pine').hidden;
+
+const posted = [];
+api = async (path, body) => {
+  if (path === '/config') return {llm:{active:'a',endpoints:[{name:'a',model:'m1'},{name:'b',model:'m2'}],agents:[],role_tiers:{light:{endpoint:'a',model:'m1'},deep:{endpoint:'b',model:'m2'}}},network:{},params:{time_window_hours:24},desktop:{},research:{max_requests:100,deadline_s:600},intel:{keyed:[],catalog:[]}};
+  posted.push([path, body]);
+  return {};
+};
+state.config = await api('/config');
+renderRoles();
+const btn = $('role-tiers').children.at(-1).children[0];
+await btn.listeners.click();
+finish({tradeVisible, synthVisible, watchVisible, topicVisible, posted});
+""")
+    assert result["tradeVisible"] is True
+    assert result["synthVisible"] is False
+    assert result["watchVisible"] is False
+    assert result["topicVisible"] is False
+    assert result["posted"] == [
+        [
+            "/config/llm/tiers",
+            {
+                "light_endpoint": "a",
+                "light_model": "m1",
+                "deep_endpoint": "b",
+                "deep_model": "m2",
+            },
+        ]
+    ]

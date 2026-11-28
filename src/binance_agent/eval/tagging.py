@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from math import ceil, floor
+from math import ceil, floor, isfinite
 from typing import Any
 
 from ..agents.validation import extract_prices
+from ..indicators import ta
 
 # outcome 枚举
 TARGET_HIT = "target_hit"
@@ -25,6 +26,8 @@ NOT_APPLICABLE = "not_applicable"
 UNEVALUABLE = "unevaluable"
 FETCH_FAILED = "fetch_failed"
 OUTCOME_POLICY_VERSION = "ohlc-conservative-v1"
+DEFAULT_FEE_BPS = 10.0
+DEFAULT_SLIPPAGE_ATR = 0.10
 
 
 @dataclass
@@ -53,6 +56,9 @@ class OutcomeRecord:
     kline_interval: str | None = None
     window_hours: int = 0
     reason: str = ""
+    friction_r: float | None = None
+    net_r_realized: float | None = None
+    volatility_regime: str | None = None
 
     def append_kwargs(self) -> dict[str, Any]:
         """转成 ``FileOutcomeStore.append(**kwargs)`` 的入参(resolved_at 由 store 补当前时刻)。"""
@@ -70,6 +76,9 @@ class OutcomeRecord:
             "stop": self.stop,
             "targets": self.targets,
             "r_realized": self.r_realized,
+            "friction_r": self.friction_r,
+            "net_r_realized": self.net_r_realized,
+            "volatility_regime": self.volatility_regime,
             "entered_at": self.entered_at,
             "evaluation_started_at": self.evaluation_started_at,
             "evaluation_ended_at": self.evaluation_ended_at,
@@ -109,12 +118,44 @@ def evaluation_window_ms(completed: datetime, window_hours: int) -> tuple[int, i
     return ceil(completed.timestamp() * 1000), floor(end.timestamp() * 1000)
 
 
+def _snapshot_volatility(
+    run: dict[str, Any], entry_fill: float | None
+) -> tuple[str | None, float | None]:
+    """从建议时的一小时快照识别波动状态,并对齐 ATR 与模拟成交价的尺度。"""
+    rows = ((run.get("market_snapshot") or {}).get("klines") or {}).get("1h") or []
+    if len(rows) < 30:
+        return None, None
+    try:
+        highs = [float(r["high"]) for r in rows]
+        lows = [float(r["low"]) for r in rows]
+        closes = [float(r["close"]) for r in rows]
+    except (KeyError, TypeError, ValueError):
+        return None, None
+    summary = ta.summarize(highs, lows, closes)
+    pct = summary.get("atr_percentile")
+    if pct is not None and isinstance(pct, (int, float)) and isfinite(pct):
+        regime = "low" if pct < 0.33 else ("normal" if pct <= 0.67 else "high")
+    else:
+        regime = None
+    atr14 = summary.get("atr14")
+    kline_close = summary.get("close")
+    effective_atr = None
+    if atr14 is not None and atr14 > 0:
+        if entry_fill is not None and kline_close is not None and kline_close > 0:
+            effective_atr = (atr14 / kline_close) * entry_fill
+        else:
+            effective_atr = atr14
+    return regime, effective_atr
+
+
 def tag_run(
     run: dict[str, Any],
     klines: list[dict[str, Any]],
     *,
     window_hours: int,
     kline_interval: str | None = None,
+    fee_bps: float = DEFAULT_FEE_BPS,
+    slippage_atr: float = DEFAULT_SLIPPAGE_ATR,
 ) -> OutcomeRecord:
     """对一条 run 建议按回拉 K 线回溯裁决,产出 OutcomeRecord。
 
@@ -229,6 +270,18 @@ def tag_run(
         return _unevaluable(base, "风险距离无效(实际模拟入场价与止损方向错误)")
     base.target_evaluated = t1
 
+    def with_net_r() -> OutcomeRecord:
+        """仅为已入场且有毛 R 的裁决补充摩擦成本与净 R。"""
+        if base.r_realized is not None:
+            vol_regime, effective_atr = _snapshot_volatility(run, entry_fill)
+            base.volatility_regime = vol_regime
+            friction = entry_fill * (max(0.0, fee_bps) / 10_000.0) + max(0.0, slippage_atr) * (
+                effective_atr or 0.0
+            )
+            base.friction_r = round(friction / risk, 4)
+            base.net_r_realized = round(base.r_realized - base.friction_r, 4)
+        return base
+
     # 4) 出场判定:自入场那根起,先触发者胜;同根同时触及 → 保守判 stop_hit
     for k in ordered[entered_idx:]:
         high, low = float(k["high"]), float(k["low"])
@@ -240,12 +293,12 @@ def tag_run(
             base.outcome = STOP_HIT
             base.r_realized = -1.0
             base.reason = "触发止损(同根同时触及止盈时保守判止损)" if tgt_trig else "触发止损"
-            return base
+            return with_net_r()
         if tgt_trig:
             base.outcome = TARGET_HIT
             base.r_realized = round(abs(t1 - entry_fill) / risk, 4)
             base.reason = "触发第一目标止盈"
-            return base
+            return with_net_r()
 
     # 5) 窗口内未触发任一:浮动盈亏(以末根 close 计)
     last_close = float(ordered[-1]["close"])
@@ -253,7 +306,7 @@ def tag_run(
     base.outcome = OPEN
     base.r_realized = round(signed / risk, 4)
     base.reason = "回拉窗口结束仍未触发止损或止盈,记浮动盈亏"
-    return base
+    return with_net_r()
 
 
 def _target_numbers(targets: Any) -> list[float]:

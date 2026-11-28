@@ -100,3 +100,42 @@ def test_legacy_refetch_setting_warns_and_migrates() -> None:
         settings = settings_mod.Settings(runtime={"strategy_planner_refetch_enabled": False})
 
     assert settings.runtime.preflight_refetch_enabled is False
+
+
+@pytest.mark.parametrize(
+    "preset,expected",
+    [
+        (
+            "standard",
+            {
+                "max_tasks": 6,
+                "max_rounds": 2,
+                "max_documents": 12,
+                "max_requests": 100,
+                "deadline_s": 600,
+                "max_debate_rounds": 2,
+            },
+        ),
+        (
+            "fast",
+            {
+                "max_tasks": 3,
+                "max_rounds": 1,
+                "max_documents": 6,
+                "max_requests": 40,
+                "deadline_s": 300,
+                "max_debate_rounds": 1,
+            },
+        ),
+    ],
+)
+def test_research_preset_values(preset: str, expected: dict[str, int]) -> None:
+    values = settings_mod.research_preset_values(preset)
+    assert values == expected
+    values["max_tasks"] = 999
+    assert settings_mod.research_preset_values(preset) == expected
+
+
+def test_unknown_research_preset() -> None:
+    with pytest.raises(ValueError, match="未知研究预设: unknown"):
+        settings_mod.research_preset_values("unknown")

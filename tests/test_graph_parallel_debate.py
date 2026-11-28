@@ -200,3 +200,189 @@ async def test_debate_runs_to_max_rounds_while_new_evidence_keeps_arriving() -> 
     assert len(result["debate_turns"]) == 6
     assert result["debate_grounding"]["convergence"]["stop_reason"] == "max_rounds"
     assert [r["new_verified_sources"] for r in result["debate_grounding"]["rounds"]] == [2, 2, 2]
+
+
+async def test_unanimous_analysts_route_through_devil_advocate_once() -> None:
+    from binance_agent.infra.settings import ResearchConfig
+    from binance_agent.intel.evidence import evidence_document
+    from test_news_research_graph import ResearchModel
+
+    class _UnusedDebateModel(FakeListChatModel):
+        async def ainvoke(  # type: ignore[override]
+            self, *args: Any, **kwargs: Any
+        ) -> Any:
+            raise AssertionError("two-sided debater must not run when analysts are unanimous")
+
+    class _BullishResearchModel(ResearchModel):
+        async def ainvoke(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+            reply = await super().ainvoke(messages, *args, **kwargs)
+            data = json.loads(str(reply.content))
+            if "facts" in data:
+                data["stance"] = "bullish"
+                for fact in data["facts"]:
+                    fact["statement"] = "Bitcoin spot volume rises steadily."
+                reply.content = json.dumps(data)
+            return reply
+
+    research_model = _BullishResearchModel(responses=["unused"])
+
+    async def fake_fetch(url: str) -> Any:
+        return evidence_document(
+            url=url,
+            text="Bitcoin spot volume rises steadily.",
+            level="body",
+        )
+
+    fakes: dict[str, Any] = {
+        "research_supervisor": research_model,
+        "news_researcher": research_model,
+        "evidence_verifier": research_model,
+        "technical": FakeListChatModel(
+            responses=['{"stance":"bullish","confidence":0.85,"summary":"技术偏多"}']
+        ),
+        "funding": FakeListChatModel(
+            responses=['{"stance":"bullish","confidence":0.8,"summary":"资金偏多"}']
+        ),
+        "news_sentiment": FakeListChatModel(
+            responses=['{"stance":"bullish","confidence":0.75,"summary":"情绪偏多"}']
+        ),
+        "bull_debater": _UnusedDebateModel(responses=["unused"]),
+        "bear_debater": _UnusedDebateModel(responses=["unused"]),
+        "devil_advocate": _SlowDebateModel(
+            responses=[
+                _claim_reply(
+                    "一致看多下仍须防范现价附近追高回撤",
+                    "snapshot_data.ticker_24h.lastPrice",
+                    "100",
+                )
+            ]
+        ),
+        "research_manager": FakeListChatModel(responses=["经过单侧反方质询,保留谨慎偏多"]),
+        "strategy_synth": FakeListChatModel(
+            responses=[
+                '{"direction":"long","decision_type":"trade","entry_zone":"100",'
+                '"stop_loss":"95","targets":["115"],"confidence":0.8,'
+                '"invalidation":"1h 收盘跌破 95","unpaid_risks":[],'
+                '"counterparty_risk":"多头拥挤但资金费率温和","rationale":"一致看多且反方质询可控"}'
+            ]
+        ),
+    }
+    graph = build_graph(
+        lambda agent: fakes[agent],
+        research_config=ResearchConfig(enabled=True),
+        research_fetch=fake_fetch,
+    )
+    state = _initial_state(with_event=False)
+    state["intel_snapshot"]["news_items"] = [
+        {
+            "title": "Bitcoin spot volume rises steadily",
+            "summary": "Volume up.",
+            "url": "https://news.example.com/btc",
+            "source": "fixture",
+            "published_at": None,
+        }
+    ]
+
+    result = await graph.ainvoke(state)
+
+    assert result["debate_mode"] == "devil_advocate"
+    assert len(result["debate_turns"]) == 1
+    assert result["debate_turns"][0].side == "bear"
+    assert result["debate_grounding"]["mode"] == "devil_advocate"
+    assert result["debate_grounding"]["verified_count"] == 1
+    devil = fakes["devil_advocate"]
+    assert isinstance(devil, _SlowDebateModel)
+    assert len(devil.human_payloads) == 1
+    assert json.loads(devil.human_payloads[0])["opposing_side"] == "bear"
+    advice = result["final_advice"]
+    assert advice.decision_type == "trade"
+    assert not any("0%" in reason for reason in advice.confidence_reasons)
+
+
+async def test_bearish_plus_neutral_analysts_route_through_bull_devil_advocate() -> None:
+    from binance_agent.infra.settings import ResearchConfig
+    from binance_agent.intel.evidence import evidence_document
+    from test_news_research_graph import ResearchModel
+
+    class _UnusedDebateModel(FakeListChatModel):
+        async def ainvoke(  # type: ignore[override]
+            self, *args: Any, **kwargs: Any
+        ) -> Any:
+            raise AssertionError("two-sided debater must not run without directional conflict")
+
+    class _NeutralResearchModel(ResearchModel):
+        async def ainvoke(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+            reply = await super().ainvoke(messages, *args, **kwargs)
+            data = json.loads(str(reply.content))
+            if "facts" in data:
+                data["stance"] = "neutral"
+                for fact in data["facts"]:
+                    fact["statement"] = "Bitcoin ETF inflows remain flat."
+                reply.content = json.dumps(data)
+            return reply
+
+    research_model = _NeutralResearchModel(responses=["unused"])
+
+    async def fake_fetch(url: str) -> Any:
+        return evidence_document(
+            url=url,
+            text="Bitcoin ETF inflows remain flat.",
+            level="body",
+        )
+
+    fakes: dict[str, Any] = {
+        "research_supervisor": research_model,
+        "news_researcher": research_model,
+        "evidence_verifier": research_model,
+        "technical": FakeListChatModel(
+            responses=['{"stance":"bearish","confidence":0.8,"summary":"技术偏空"}']
+        ),
+        "funding": FakeListChatModel(
+            responses=['{"stance":"bearish","confidence":0.75,"summary":"资金偏空"}']
+        ),
+        "bull_debater": _UnusedDebateModel(responses=["unused"]),
+        "bear_debater": _UnusedDebateModel(responses=["unused"]),
+        "devil_advocate": _SlowDebateModel(
+            responses=[
+                _claim_reply(
+                    "一致看空下仍须防范空头回补与支撑反弹",
+                    "snapshot_data.ticker_24h.lastPrice",
+                    "100",
+                )
+            ]
+        ),
+        "research_manager": FakeListChatModel(responses=["经过多方反方质询,维持偏空但严设止损"]),
+        "strategy_synth": FakeListChatModel(
+            responses=[
+                '{"direction":"short","decision_type":"trade","entry_zone":"100",'
+                '"stop_loss":"105","targets":["85"],"confidence":0.8,'
+                '"invalidation":"1h 收盘站上 105","unpaid_risks":[],'
+                '"counterparty_risk":"空头拥挤需防轧空","rationale":"一致看空"}'
+            ]
+        ),
+    }
+    graph = build_graph(
+        lambda agent: fakes[agent],
+        research_config=ResearchConfig(enabled=True),
+        research_fetch=fake_fetch,
+    )
+    state = _initial_state(with_event=False)
+    state["intel_snapshot"]["news_items"] = [
+        {
+            "title": "Bitcoin ETF inflows remain flat",
+            "summary": "Flat flows.",
+            "url": "https://news.example.com/flat",
+            "source": "fixture",
+            "published_at": None,
+        }
+    ]
+
+    result = await graph.ainvoke(state)
+
+    assert result["debate_mode"] == "devil_advocate"
+    assert len(result["debate_turns"]) == 1
+    assert result["debate_turns"][0].side == "bull"
+    devil = fakes["devil_advocate"]
+    assert isinstance(devil, _SlowDebateModel)
+    assert json.loads(devil.human_payloads[0])["opposing_side"] == "bull"
+    assert result["final_advice"].decision_type == "trade"

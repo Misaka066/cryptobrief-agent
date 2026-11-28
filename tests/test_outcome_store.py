@@ -97,3 +97,24 @@ def test_read_skips_blank_and_corrupt_lines(tmp_path: Path) -> None:
     _append(store, run_id="run2")
     ids = {r["run_id"] for r in store.list_all()}
     assert ids == {"run1", "run2"}
+
+
+def test_net_r_fields_roundtrip_and_legacy_read(tmp_path: Path) -> None:
+    path = tmp_path / "outcomes.jsonl"
+    path.write_text(
+        '{"run_id": "legacy", "outcome": "stop_hit", "r_realized": -1}\n', encoding="utf-8"
+    )
+    store = FileOutcomeStore(path)
+    rec = _append(store, run_id="new", friction_r=0.1, net_r_realized=1.4, volatility_regime="low")
+    legacy, stored = FileOutcomeStore(path).list_all()
+    assert stored == rec
+    assert stored["friction_r"] == 0.1
+    assert stored["net_r_realized"] == 1.4
+    assert stored["volatility_regime"] == "low"
+    assert legacy["r_realized"] == -1
+    for key in ("friction_r", "net_r_realized", "volatility_regime"):
+        assert key not in legacy
+    default = _append(store, run_id="default")
+    assert default["friction_r"] is None
+    assert default["net_r_realized"] is None
+    assert default["volatility_regime"] is None

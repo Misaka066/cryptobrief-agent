@@ -7,7 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from .state import AnalystReport, StrategyAdvice
-from .validation import DataQualityReport, RiskGateResult
+from .validation import DataQualityReport, RiskGateResult, independent_analyst_groups
 
 
 class CalibratedConfidence(BaseModel):
@@ -118,30 +118,57 @@ def calibrate_confidence(
     # 证据完整性只衡量结构化引用路径和值;0 claims 明确按 0% 处理。
     # 有方向时看支持方去重后的独立数据点,并比较双方可核验证据的多寡。
     grounding = debate_grounding or {}
-    by_side = grounding.get("by_side")
-    support_side = {"long": "bull", "short": "bear"}.get(advice.direction)
-    if support_side and isinstance(by_side, dict) and isinstance(by_side.get(support_side), dict):
-        support = by_side[support_side]
-        oppose = by_side.get("bear" if support_side == "bull" else "bull") or {}
-        label = "多" if support_side == "bull" else "空"
-        source_ratio = _bounded(support.get("source_verified_ratio"), default=0.0)
-        if source_ratio < 0.5:
-            cap = _cap(cap, 0.6)
-            reasons.append(f"辩论支持方({label})独立证据完整性 {source_ratio:.0%},限制最终置信度")
-        support_count = int(support.get("verified_sources") or 0)
-        oppose_count = int(oppose.get("verified_sources") or 0)
-        if oppose_count > support_count:
-            cap = _cap(cap, 0.55)
-            reasons.append(
-                f"辩论反方可核验独立证据多于支持方({oppose_count}>{support_count}),限制最终置信度"
-            )
+    if grounding.get("mode") == "devil_advocate":
+        by_side = grounding.get("by_side")
+        support_side = {"long": "bull", "short": "bear"}.get(advice.direction)
+        if support_side and isinstance(by_side, dict):
+            oppose_side = "bear" if support_side == "bull" else "bull"
+            oppose = by_side.get(oppose_side) or {}
+            oppose_verified = int(oppose.get("verified_sources") or 0)
+            if oppose_verified == 0:
+                cap = _cap(cap, 0.60)
+                reasons.append("反方压力测试未产出可核验独立论据,限制最终置信度")
+            elif oppose_verified >= 2:
+                cap = _cap(cap, 0.70)
+                reasons.append(
+                    f"单侧反方压力测试发现 {oppose_verified} 条可核验反向依据,适度限制最终置信度"
+                )
     else:
-        verified_ratio = grounding.get("verified_ratio")
-        if verified_ratio is None:  # v0.1 历史报告读取兼容
-            verified_ratio = grounding.get("grounded_ratio")
-        if isinstance(verified_ratio, (int, float)) and verified_ratio < 0.5:
-            cap = _cap(cap, 0.6)
-            reasons.append(f"辩论证据完整性 {verified_ratio:.0%},限制最终置信度")
+        by_side = grounding.get("by_side")
+        support_side = {"long": "bull", "short": "bear"}.get(advice.direction)
+        if (
+            support_side
+            and isinstance(by_side, dict)
+            and isinstance(by_side.get(support_side), dict)
+        ):
+            support = by_side[support_side]
+            oppose = by_side.get("bear" if support_side == "bull" else "bull") or {}
+            label = "多" if support_side == "bull" else "空"
+            source_ratio = _bounded(support.get("source_verified_ratio"), default=0.0)
+            if source_ratio < 0.5:
+                cap = _cap(cap, 0.6)
+                reasons.append(
+                    f"辩论支持方({label})独立证据完整性 {source_ratio:.0%},限制最终置信度"
+                )
+            support_count = int(support.get("verified_sources") or 0)
+            oppose_count = int(oppose.get("verified_sources") or 0)
+            if oppose_count > support_count:
+                cap = _cap(cap, 0.55)
+                reasons.append(
+                    f"辩论反方可核验独立证据多于支持方({oppose_count}>{support_count}),限制最终置信度"
+                )
+        else:
+            verified_ratio = grounding.get("verified_ratio")
+            if verified_ratio is None:  # v0.1 历史报告读取兼容
+                verified_ratio = grounding.get("grounded_ratio")
+            if isinstance(verified_ratio, (int, float)) and verified_ratio < 0.5:
+                cap = _cap(cap, 0.6)
+                reasons.append(f"辩论证据完整性 {verified_ratio:.0%},限制最终置信度")
+
+    unpaid = [str(r).strip() for r in advice.unpaid_risks if str(r).strip()]
+    if unpaid:
+        cap = _cap(cap, 0.55)
+        reasons.append("存在未覆盖外部事件风险,置信度上限 55%")
 
     rule_signal = _evidence_confidence(model_confidence, analyst_avg, data_quality.score)
     pre_policy = min(advice.confidence, rule_signal, cap)
@@ -197,24 +224,7 @@ def _strategy_runtime(runtime_events: list[dict[str, Any]]) -> dict[str, Any] | 
     return None
 
 
-def _independent_groups(reports: list[AnalystReport]) -> list[list[AnalystReport]]:
-    """data_sources 有交集的分析师合并为一组;未声明来源的报告(历史记录)视为独立。
-
-    已有组两两不相交,新报告只需与每组比较,即可得到传递闭包。
-    """
-    groups: list[tuple[set[str], list[AnalystReport]]] = []
-    for report in reports:
-        sources = set(report.data_sources)
-        merged_sources, merged_reports = set(sources), []
-        remaining: list[tuple[set[str], list[AnalystReport]]] = []
-        for group_sources, members in groups:
-            if sources & group_sources:
-                merged_sources |= group_sources
-                merged_reports.extend(members)
-            else:
-                remaining.append((group_sources, members))
-        groups = [*remaining, (merged_sources, [*merged_reports, report])]
-    return [members for _, members in groups]
+_independent_groups = independent_analyst_groups
 
 
 def _consensus(
